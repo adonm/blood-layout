@@ -3,7 +3,7 @@
 /// containment, and CSSOM `ElementBoxMetrics`. Zero `unsafe`, zero FFI, `caps: []`.
 Package {
     name: "layout"
-    version: "0.4.1"
+    version: "0.5.0"
     caps: []
     deps: [
         Dep {

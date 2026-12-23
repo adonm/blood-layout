@@ -3486,7 +3486,7 @@ test "grid stretched item definite pct-height relayout, vertical writing-mode lr
 
 test "wrapping column flex items clamp auto cross width to fit-content(available)" {
     let markup = """
-        <html><body>
+        <html><head><style>body { margin: 0; }</style></head><body>
             <div style="display: flex; flex-direction: column; flex-wrap: wrap; width: 50px; height: 100px;">
                 <div id="a" style="height: 100px;">
                     <div style="width: 25px; display: inline-block;"></div>
@@ -3524,5 +3524,193 @@ test "wrapping column flex items clamp auto cross width to fit-content(available
     assert approx_eq(ma.offset_width, 50.0, 0.5)
     assert approx_eq(mb.offset_left, 50.0, 0.5) && approx_eq(mb.offset_width, 50.0, 0.5)
     assert approx_eq(mc.offset_width, 100.0, 0.5)
+}
+
+test "v0.5 flexbox vertical writing-mode logical box properties and align-content overflow" {
+    let markup = """
+        <html><head><style>
+          body { margin: 0; }
+          #vwrap {
+            display: flex;
+            writing-mode: vertical-rl;
+            flex-wrap: wrap;
+            block-size: 100px;
+            inline-size: 80px;
+            align-content: center;
+          }
+          #v1, #v2 { inline-size: 60px; block-size: 40px; padding-inline-start: 10px; box-sizing: border-box; }
+          #fwrap {
+            display: flex;
+            flex-wrap: wrap;
+            width: 60px;
+            height: 40px;
+            align-content: center;
+          }
+          #f1, #f2 { width: 50px; height: 30px; }
+        </style></head><body>
+          <div id="vwrap"><div id="v1"></div><div id="v2"></div></div>
+          <div id="fwrap"><div id="f1"></div><div id="f2"></div></div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(vw) = dom.get_element_by_id("vwrap") else { assert false; return }
+    let .Some(v1) = dom.get_element_by_id("v1") else { assert false; return }
+    let .Some(v2) = dom.get_element_by_id("v2") else { assert false; return }
+    let .Some(f1) = dom.get_element_by_id("f1") else { assert false; return }
+    let .Some(f2) = dom.get_element_by_id("f2") else { assert false; return }
+    let .Some(mvw) = boxes[vw.index()] else { assert false; return }
+    let .Some(mv1) = boxes[v1.index()] else { assert false; return }
+    let .Some(mv2) = boxes[v2.index()] else { assert false; return }
+    let .Some(mf1) = boxes[f1.index()] else { assert false; return }
+    let .Some(mf2) = boxes[f2.index()] else { assert false; return }
+    assert approx_eq(mvw.offset_width, 100.0, 0.5) && approx_eq(mvw.offset_height, 80.0, 0.5)
+    assert approx_eq(mv1.offset_width, 40.0, 0.5) && approx_eq(mv1.offset_height, 60.0, 0.5)
+    assert mv1.offset_left > mv2.offset_left
+    assert approx_eq(mf2.offset_top - mf1.offset_top, 30.0, 0.5)
+}
+
+test "v0.5 flexbox baseline alignment scroll-container clamp and fieldset legend" {
+    let markup = """
+        <html><head><style>
+          body { margin: 0; }
+          #bflex { display: flex; align-items: baseline; }
+          #sc { overflow: hidden; height: 20px; width: 40px; padding-top: 5px; box-sizing: border-box; }
+          #sc-inner { height: 60px; }
+          #tall { padding-top: 30px; width: 40px; height: 20px; }
+          #fs { margin: 0; padding: 0; border: 10px solid black; }
+          #leg { height: 20px; width: 30px; }
+          #fsc { height: 40px; width: 50px; }
+        </style></head><body>
+          <div id="bflex">
+            <div id="sc"><div id="sc-inner"></div></div>
+            <div id="tall"><div style="height: 10px;"></div></div>
+          </div>
+          <fieldset id="fs">
+            <div id="fsc"></div>
+            <legend id="leg"></legend>
+          </fieldset>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(sc) = dom.get_element_by_id("sc") else { assert false; return }
+    let .Some(tl) = dom.get_element_by_id("tall") else { assert false; return }
+    let .Some(leg) = dom.get_element_by_id("leg") else { assert false; return }
+    let .Some(fsc) = dom.get_element_by_id("fsc") else { assert false; return }
+    let .Some(msc) = boxes[sc.index()] else { assert false; return }
+    let .Some(mtl) = boxes[tl.index()] else { assert false; return }
+    let .Some(mleg) = boxes[leg.index()] else { assert false; return }
+    let .Some(mfsc) = boxes[fsc.index()] else { assert false; return }
+    // Scroll container baseline clamps to border-box bottom (20px), aligning below tall's baseline (40px).
+    assert approx_eq(msc.offset_top - mtl.offset_top, 20.0, 0.5)
+    // First <legend> is reordered to block-start above preceding sibling content.
+    assert mleg.offset_top < mfsc.offset_top
+}
+
+test "v0.5 flexbox percentage gap padding height stretch overflow clip and zero flex-basis" {
+    let markup = """
+        <html><head><style>
+          body { margin: 0; }
+          #pgap { display: flex; width: 200px; column-gap: 10%; }
+          #pg1, #pg2 { width: 50px; height: 20px; }
+          #ppad { width: 100px; padding-top: 25%; height: 10px; }
+          #pstr { height: 80px; width: 100px; }
+          #strc { height: stretch; width: 50px; }
+          #zcol { display: flex; flex-direction: column; width: 100px; }
+          #zb { flex: 1 0 0px; }
+          #zinner { height: 35px; }
+          #clipflex { display: flex; width: 30px; }
+          #clipitem { overflow-x: clip; overflow-y: visible; }
+          #clipinner { width: 60px; height: 10px; }
+        </style></head><body>
+          <div id="pgap"><div id="pg1"></div><div id="pg2"></div></div>
+          <div style="width: 100px;"><div id="ppad"></div></div>
+          <div id="pstr"><div id="strc"></div></div>
+          <div id="zcol"><div id="zb"><div id="zinner"></div></div></div>
+          <div id="clipflex"><div id="clipitem"><div id="clipinner"></div></div></div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(pg1) = dom.get_element_by_id("pg1") else { assert false; return }
+    let .Some(pg2) = dom.get_element_by_id("pg2") else { assert false; return }
+    let .Some(ppad) = dom.get_element_by_id("ppad") else { assert false; return }
+    let .Some(strc) = dom.get_element_by_id("strc") else { assert false; return }
+    let .Some(zb) = dom.get_element_by_id("zb") else { assert false; return }
+    let .Some(ci) = dom.get_element_by_id("clipitem") else { assert false; return }
+    let .Some(mpg1) = boxes[pg1.index()] else { assert false; return }
+    let .Some(mpg2) = boxes[pg2.index()] else { assert false; return }
+    let .Some(mpp) = boxes[ppad.index()] else { assert false; return }
+    let .Some(mstr) = boxes[strc.index()] else { assert false; return }
+    let .Some(mzb) = boxes[zb.index()] else { assert false; return }
+    let .Some(mci) = boxes[ci.index()] else { assert false; return }
+    assert approx_eq(mpg2.offset_left - (mpg1.offset_left + mpg1.offset_width), 20.0, 0.5)
+    assert approx_eq(mpp.offset_height, 35.0, 0.5)
+    assert approx_eq(mstr.offset_height, 80.0, 0.5)
+    assert approx_eq(mzb.offset_height, 35.0, 0.5)
+    // overflow-x: clip is not a scroll container, so automatic minimum width stays 60px.
+    assert approx_eq(mci.offset_width, 60.0, 0.5)
+}
+
+test "v0.5 grid baseline shim styled pseudo-boxes abspos grid-area and compute_grid_tracks" {
+    let markup = """
+        <html><head><style>
+          body { margin: 0; }
+          #g {
+            display: grid;
+            position: relative;
+            font-size: 0;
+            width: 0;
+            height: 0;
+            grid-template-columns: 50px 50px;
+            grid-template-rows: minmax(auto, 0px);
+            align-items: baseline;
+          }
+          #i1 { padding-top: 25px; }
+          #i2 { padding-bottom: 25px; }
+          #i1::before, #i2::before {
+            content: '';
+            display: inline-block;
+            width: 25px;
+            height: 25px;
+            vertical-align: bottom;
+          }
+          #i2::before { vertical-align: top; }
+          #area {
+            position: absolute;
+            left: 0; right: 0; top: 0; bottom: 0;
+            grid-column: 1 / 3;
+            grid-row: 1 / 2;
+          }
+        </style></head><body>
+          <div id="g">
+            <div id="i1"></div>
+            <div id="i2"></div>
+            <div id="area"></div>
+          </div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let tracks = compute_grid_tracks(dom, styles, 800.0, 600.0)
+    let .Some(g) = dom.get_element_by_id("g") else { assert false; return }
+    let .Some(i1) = dom.get_element_by_id("i1") else { assert false; return }
+    let .Some(i2) = dom.get_element_by_id("i2") else { assert false; return }
+    let .Some(ar) = dom.get_element_by_id("area") else { assert false; return }
+    let .Some(mi1) = boxes[i1.index()] else { assert false; return }
+    let .Some(mi2) = boxes[i2.index()] else { assert false; return }
+    let .Some(mar) = boxes[ar.index()] else { assert false; return }
+    assert approx_eq(mi1.offset_left, 0.0, 0.5) && approx_eq(mi1.offset_top, 0.0, 0.5)
+    assert approx_eq(mi2.offset_left, 50.0, 0.5) && approx_eq(mi2.offset_top, 50.0, 0.5)
+    assert approx_eq(mar.offset_width, 100.0, 0.5) && approx_eq(mar.offset_height, 75.0, 0.5)
+    assert tracks.len() == 1
+    assert tracks[0].dom_id == g
+    assert tracks[0].columns.len() == 2 && approx_eq(tracks[0].columns[0], 50.0, 0.5) && approx_eq(tracks[0].columns[1], 50.0, 0.5)
+    assert tracks[0].rows.len() == 1 && approx_eq(tracks[0].rows[0], 75.0, 0.5)
 }
 
