@@ -1,6 +1,9 @@
+/// `layout`: pure-Blood CSS Box, Block/Inline IFC, Flexbox, 2D Grid, Table, Float, and
+/// Positioned flat-arena layout engine with Taffy-style caching, rounding, CSS math,
+/// containment, and CSSOM `ElementBoxMetrics`. Zero `unsafe`, zero FFI, `caps: []`.
 Package {
     name: "layout"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: []
     deps: [
         Dep {
@@ -9,7 +12,7 @@ Package {
         }
         Dep {
             name: "css"
-            source: .Git { url: "https://github.com/adonm/blood-css.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/adonm/blood-css.git", tag: "v0.2.0" }
         }
     ]
 }

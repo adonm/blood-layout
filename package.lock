@@ -12,10 +12,10 @@ Lock {
     LockedDep {
       name: "css"
       url: "https://github.com/adonm/blood-css.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "4e514cc5066f9f3c1713218ef53e981d2cdc405e"
-      hash: "blake3:003c9e5735ffad77830893044007ef132d1a8bc29a3bad2af3a893c255e6eda2"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "020ac42d3087cbe7f9cad62c41a09792d55bd8cc"
+      hash: "blake3:1c35f045f97b2b4427a7a9406df1bec53ec85a42d430563060bfc40bca16914b"
       deps: ["color", "html", "motion"]
     }
     LockedDep {
