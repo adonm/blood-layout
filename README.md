@@ -19,7 +19,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 Add `layout` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name layout github:adonm/blood-layout@v0.1.0
+blood pkg add --name layout github:adonm/blood-layout@v0.2.0
 ```
 
 Or add the dependency directly in `package.blood` and run `blood pkg lock`:
@@ -32,21 +32,21 @@ Package {
             name: "html"
             source: .Git {
                 url: "https://github.com/adonm/blood-html.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
             }
         }
         Dep {
             name: "css"
             source: .Git {
                 url: "https://github.com/adonm/blood-css.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
             }
         }
         Dep {
             name: "layout"
             source: .Git {
                 url: "https://github.com/adonm/blood-layout.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
             }
         }
     ]
