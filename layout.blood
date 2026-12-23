@@ -224,6 +224,63 @@ pub fn DisplayDoc.find_matches(doc: DisplayDoc, needle: str) -> Vec<FindMatch> {
     out
 }
 
+priv fn snap_coord(v: f32, scale: f32) -> f32 {
+    let r = if scale == 1.0 {
+        std.f32.round(v)
+    } else {
+        std.f32.round(v * scale) / scale
+    }
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn round_rect_cumulative(r: Rect, scale: f32) -> Rect {
+    let rx = snap_coord(r.x, scale)
+    let ry = snap_coord(r.y, scale)
+    let rr = snap_coord(r.x + r.width, scale)
+    let rb = snap_coord(r.y + r.height, scale)
+    Rect {
+        x: rx
+        y: ry
+        width: f32_max(rr - rx, 0.0)
+        height: f32_max(rb - ry, 0.0)
+    }
+}
+
+/// Cumulative viewport pixel-grid rounding pass (Taffy `round_layout` algorithm) quantized to `scale`
+/// device pixels per logical pixel (`scale <= 0` or non-finite falls back to `1.0`).
+/// Computes `width = round(x + w) - round(x)` and `height = round(y + h) - round(y)` so adjacent
+/// flex, grid, table, and block siblings meet cleanly without 1px subpixel seams or cumulative drift.
+pub fn round_display_doc_scaled(mut doc: DisplayDoc, scale: f32) {
+    let eff_scale = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    for b in mut doc.blocks {
+        b.rect = round_rect_cumulative(b.rect, eff_scale)
+        for line in mut b.lines {
+            let ry = snap_coord(line.y, eff_scale)
+            let rb = snap_coord(line.y + line.height, eff_scale)
+            line.y = ry
+            line.height = f32_max(rb - ry, 0.0)
+            line.width = f32_max(snap_coord(line.width, eff_scale), 0.0)
+        }
+        for lb in mut b.link_boxes {
+            lb.rect = round_rect_cumulative(lb.rect, eff_scale)
+        }
+        for bg in mut b.inline_bg_boxes {
+            bg.rect = round_rect_cumulative(bg.rect, eff_scale)
+        }
+    }
+    doc.content_height = f32_max(snap_coord(doc.content_height, eff_scale), 0.0)
+}
+
+/// Cumulative 1px integer pixel-grid rounding pass over a `DisplayDoc` (Taffy `round_layout` algorithm).
+pub fn round_display_doc(mut doc: DisplayDoc) {
+    round_display_doc_scaled(mut doc, 1.0)
+}
+
+/// Method wrapper for `round_display_doc`.
+pub fn DisplayDoc.round_layout(mut doc: DisplayDoc) {
+    round_display_doc(mut doc)
+}
+
 pub fn DisplayDoc.dump_text(doc: DisplayDoc) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("# ")
@@ -559,8 +616,31 @@ pub fn DisplayDoc.dump_json(doc: DisplayDoc) -> str {
     out.to_str() ?? "{}"
 }
 
+@derive(Copy, Eq)
+priv enum FlexWrapMode {
+    NoWrap
+    Wrap
+    WrapReverse
+    Balance
+    BalanceReverse
+}
+
+@derive(Copy, Eq)
+priv struct ContainFlags {
+    size: bool = false
+    inline_size: bool = false
+    layout: bool = false
+    paint: bool = false
+}
+
+priv fn ContainFlags.any(c: ContainFlags) -> bool {
+    c.size || c.inline_size || c.layout || c.paint
+}
+
 priv struct LayoutExtra {
     flex_reverse: bool = false
+    flex_wrap_mode: Option<FlexWrapMode> = .None
+    contain: ContainFlags = ContainFlags {}
     display_grid: bool = false
     display_inline_grid: bool = false
     display_inline_block: bool = false
@@ -570,6 +650,8 @@ priv struct LayoutExtra {
     has_author_margin: bool = false
     row_gap: Option<f32> = .None
     col_gap: Option<f32> = .None
+    raw_row_gap_math: Option<str> = .None
+    raw_col_gap_math: Option<str> = .None
     raw_col_tracks: Option<str> = .None
     raw_row_tracks: Option<str> = .None
     raw_auto_rows: Option<str> = .None
@@ -589,7 +671,47 @@ priv struct LayoutExtra {
     max_width_fit_limit: Option<f32> = .None
     max_width_fit_pct: Option<f32> = .None
     max_width_pct: Option<f32> = .None
+    raw_width_math: Option<str> = .None
+    raw_min_width_math: Option<str> = .None
+    raw_max_width_math: Option<str> = .None
+    raw_height_math: Option<str> = .None
+    raw_min_height_math: Option<str> = .None
+    raw_max_height_math: Option<str> = .None
+    raw_flex_basis_math: Option<str> = .None
+    raw_margin_top_math: Option<str> = .None
+    raw_margin_right_math: Option<str> = .None
+    raw_margin_bottom_math: Option<str> = .None
+    raw_margin_left_math: Option<str> = .None
+    raw_padding_top_math: Option<str> = .None
+    raw_padding_right_math: Option<str> = .None
+    raw_padding_bottom_math: Option<str> = .None
+    raw_padding_left_math: Option<str> = .None
+    raw_width_fit: Option<str> = .None
+    raw_min_width_fit: Option<str> = .None
+    raw_max_width_fit: Option<str> = .None
     clip_zero: bool = false
+}
+
+priv fn LayoutExtra.has_box_effect(ex: LayoutExtra) -> bool {
+    ex.contain.any()
+        || ex.raw_width_math.is_some()
+        || ex.raw_min_width_math.is_some()
+        || ex.raw_max_width_math.is_some()
+        || ex.raw_height_math.is_some()
+        || ex.raw_min_height_math.is_some()
+        || ex.raw_max_height_math.is_some()
+        || ex.raw_flex_basis_math.is_some()
+        || ex.raw_margin_top_math.is_some()
+        || ex.raw_margin_right_math.is_some()
+        || ex.raw_margin_bottom_math.is_some()
+        || ex.raw_margin_left_math.is_some()
+        || ex.raw_padding_top_math.is_some()
+        || ex.raw_padding_right_math.is_some()
+        || ex.raw_padding_bottom_math.is_some()
+        || ex.raw_padding_left_math.is_some()
+        || ex.raw_width_fit.is_some()
+        || ex.raw_min_width_fit.is_some()
+        || ex.raw_max_width_fit.is_some()
 }
 
 priv struct MatchedExtraDecl {
@@ -610,6 +732,9 @@ priv struct LayoutExtras {
     has_any_inline_style: bool = false
     has_any_clear: bool = false
     has_any_shadow_or_slot: bool = false
+    viewport_width: f32 = 800.0
+    viewport_height: f32 = 600.0
+    root_font: f32 = 16.0
 }
 
 priv fn get_layout_extra(extras: LayoutExtras, dom_id: html.NodeId) -> LayoutExtra {
@@ -885,17 +1010,33 @@ priv fn contains_ascii_ci_layout(hay: str, needle_lower: str) -> bool {
     false
 }
 
-priv fn body_may_have_extra_prop(body: str, track_table_reset: bool) -> bool {
+priv fn body_may_have_extra_prop(body: str, track_table_reset: bool, track_sizing_math: bool) -> bool {
     contains_ascii_ci_layout(body, "grid")
         || contains_ascii_ci_layout(body, "display")
         || contains_ascii_ci_layout(body, "gap")
         || contains_ascii_ci_layout(body, "margin")
         || contains_ascii_ci_layout(body, "justify-")
         || contains_ascii_ci_layout(body, "flex-direction")
+        || contains_ascii_ci_layout(body, "flex-wrap")
+        || contains_ascii_ci_layout(body, "flex-flow")
+        || contains_ascii_ci_layout(body, "contain")
         || contains_ascii_ci_layout(body, "clip")
         || contains_ascii_ci_layout(body, "max-width")
         || contains_ascii_ci_layout(body, "max-inline-size")
         || contains_ascii_ci_layout(body, "border-collapse")
+        || contains_ascii_ci_layout(body, "calc(")
+        || contains_ascii_ci_layout(body, "min(")
+        || contains_ascii_ci_layout(body, "max(")
+        || contains_ascii_ci_layout(body, "clamp(")
+        || contains_ascii_ci_layout(body, "fit-content(")
+        || (track_sizing_math && (
+            contains_ascii_ci_layout(body, "width")
+                || contains_ascii_ci_layout(body, "height")
+                || contains_ascii_ci_layout(body, "inline-size")
+                || contains_ascii_ci_layout(body, "block-size")
+                || contains_ascii_ci_layout(body, "flex-basis")
+                || contains_ascii_ci_layout(body, "padding")
+        ))
         || (track_table_reset && contains_ascii_ci_layout(body, "border"))
 }
 
@@ -975,7 +1116,356 @@ priv fn extract_raw_css_rules(css_src: str, media: css.MediaContext, mut out: Ve
     }
 }
 
-priv fn is_extra_layout_prop(prop: str, val_lower: str, track_table_reset: bool, track_display_all: bool, track_flex_dir_all: bool) -> bool {
+priv fn is_css_math_expr(val_lower: str) -> bool {
+    val_lower.starts_with("calc(")
+        || val_lower.starts_with("min(")
+        || val_lower.starts_with("max(")
+        || val_lower.starts_with("clamp(")
+}
+
+priv fn opt_css_math(s: str) -> Option<str> {
+    let t = s.trim()
+    let sl = html.ascii_lower(t)
+    if is_css_math_expr(sl) { .Some(move t) } else { .None }
+}
+
+priv fn is_css_fit_content_expr(val_lower: str) -> bool {
+    val_lower.starts_with("fit-content(") && val_lower.ends_with(")") && val_lower.len() > 13
+}
+
+priv struct LayoutMathParser {
+    src: str
+    pos: u64 = 0
+    depth: u64 = 0
+    basis: Option<f64>
+    em_font: f64
+    root_font: f64
+    vw: f64
+    vh: f64
+}
+
+priv fn lmp_skip_ws(mut p: LayoutMathParser) {
+    while p.pos < p.src.len() && is_ws_byte(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn lmp_peek(p: LayoutMathParser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src.byte(p.pos)) } else { .None }
+}
+
+priv fn lmp_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lmp_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn lmp_f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn lmp_f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn lmp_resolve_unit(p: LayoutMathParser, val: f64, unit: str) -> Option<f64> {
+    if unit.is_empty() { return .Some(val) }
+    if unit == "px" { return .Some(val) }
+    if unit == "%" {
+        return match p.basis {
+            .Some(b) => .Some(val * b / 100.0)
+            .None => .None
+        }
+    }
+    if unit == "rem" { return .Some(val * p.root_font) }
+    if unit == "em" { return .Some(val * p.em_font) }
+    if unit == "pt" { return .Some(val * 4.0 / 3.0) }
+    if unit == "ch" || unit == "ex" { return .Some(val * p.em_font * 0.5) }
+    if unit == "rch" || unit == "rex" { return .Some(val * p.root_font * 0.5) }
+    if unit == "vw" || unit == "svw" || unit == "dvw" || unit == "lvw" {
+        return .Some(val * p.vw / 100.0)
+    }
+    if unit == "vh" || unit == "svh" || unit == "dvh" || unit == "lvh" {
+        return .Some(val * p.vh / 100.0)
+    }
+    if unit == "vmin" || unit == "svmin" || unit == "dvmin" || unit == "lvmin" {
+        return .Some(val * lmp_f64_min(p.vw, p.vh) / 100.0)
+    }
+    if unit == "vmax" || unit == "svmax" || unit == "dvmax" || unit == "lvmax" {
+        return .Some(val * lmp_f64_max(p.vw, p.vh) / 100.0)
+    }
+    .None
+}
+
+priv fn lmp_parse_expr(mut p: LayoutMathParser) -> Option<f64> {
+    let .Some(acc) = lmp_parse_term(mut p) else { return .None }
+    loop {
+        lmp_skip_ws(mut p)
+        let .Some(ch) = lmp_peek(p) else { break }
+        if ch == '+' {
+            p.pos += 1
+            let .Some(rhs) = lmp_parse_term(mut p) else { return .None }
+            acc += rhs
+        } else if ch == '-' {
+            p.pos += 1
+            let .Some(rhs) = lmp_parse_term(mut p) else { return .None }
+            acc -= rhs
+        } else {
+            break
+        }
+    }
+    .Some(acc)
+}
+
+priv fn lmp_parse_term(mut p: LayoutMathParser) -> Option<f64> {
+    let .Some(acc) = lmp_parse_unary(mut p) else { return .None }
+    loop {
+        lmp_skip_ws(mut p)
+        let .Some(ch) = lmp_peek(p) else { break }
+        if ch == '*' {
+            p.pos += 1
+            let .Some(rhs) = lmp_parse_unary(mut p) else { return .None }
+            acc *= rhs
+        } else if ch == '/' {
+            p.pos += 1
+            let .Some(rhs) = lmp_parse_unary(mut p) else { return .None }
+            if rhs == 0.0 { return .None }
+            acc /= rhs
+        } else {
+            break
+        }
+    }
+    .Some(acc)
+}
+
+priv fn lmp_parse_unary(mut p: LayoutMathParser) -> Option<f64> {
+    lmp_skip_ws(mut p)
+    let .Some(ch) = lmp_peek(p) else { return .None }
+    if ch == '+' {
+        p.pos += 1
+        return lmp_parse_unary(mut p)
+    }
+    if ch == '-' {
+        p.pos += 1
+        let .Some(v) = lmp_parse_unary(mut p) else { return .None }
+        return .Some(0.0 - v)
+    }
+    lmp_parse_primary(mut p)
+}
+
+priv fn lmp_parse_primary(mut p: LayoutMathParser) -> Option<f64> {
+    if p.depth >= 16 { return .None }
+    lmp_skip_ws(mut p)
+    let .Some(ch) = lmp_peek(p) else { return .None }
+
+    if ch == '(' {
+        p.pos += 1
+        p.depth += 1
+        let res = lmp_parse_expr(mut p)
+        p.depth -= 1
+        lmp_skip_ws(mut p)
+        if lmp_peek(p) != .Some(')') { return .None }
+        p.pos += 1
+        return res
+    }
+
+    if lmp_is_alpha(ch) {
+        let fn_start = p.pos
+        while p.pos < p.src.len() && (lmp_is_alpha(p.src.byte(p.pos)) || p.src.byte(p.pos) == '-') {
+            p.pos += 1
+        }
+        let fv: view str = p.src[fn_start..p.pos]
+        let fname = html.ascii_lower(fv.to_owned())
+        if lmp_peek(p) != .Some('(') { return .None }
+        p.pos += 1
+        p.depth += 1
+
+        let args: Vec<f64> = []
+        let .Some(first) = lmp_parse_expr(mut p) else {
+            p.depth -= 1
+            return .None
+        }
+        args.push(first)
+        loop {
+            lmp_skip_ws(mut p)
+            if lmp_peek(p) != .Some(',') { break }
+            p.pos += 1
+            let .Some(arg) = lmp_parse_expr(mut p) else {
+                p.depth -= 1
+                return .None
+            }
+            args.push(arg)
+        }
+        p.depth -= 1
+        lmp_skip_ws(mut p)
+        if lmp_peek(p) != .Some(')') { return .None }
+        p.pos += 1
+
+        if fname == "calc" {
+            return if args.len() == 1 { .Some(args[0]) } else { .None }
+        }
+        if fname == "min" {
+            let best = args[0]
+            for k in 1..args.len() { best = lmp_f64_min(best, args[k]) }
+            return .Some(best)
+        }
+        if fname == "max" {
+            let best = args[0]
+            for k in 1..args.len() { best = lmp_f64_max(best, args[k]) }
+            return .Some(best)
+        }
+        if fname == "clamp" {
+            if args.len() != 3 { return .None }
+            return .Some(lmp_f64_max(args[0], lmp_f64_min(args[1], args[2])))
+        }
+        return .None
+    }
+
+    if lmp_is_digit(ch) || ch == '.' {
+        let num_start = p.pos
+        let saw_dot = false
+        while p.pos < p.src.len() {
+            let b = p.src.byte(p.pos)
+            if lmp_is_digit(b) {
+                p.pos += 1
+            } else if b == '.' && !saw_dot {
+                saw_dot = true
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        let nv: view str = p.src[num_start..p.pos]
+        let .Some(val) = (try std.num.parse_f64(nv.to_owned())).ok() else { return .None }
+        let unit_start = p.pos
+        while p.pos < p.src.len() && (lmp_is_alpha(p.src.byte(p.pos)) || p.src.byte(p.pos) == '%') {
+            p.pos += 1
+        }
+        let uv: view str = p.src[unit_start..p.pos]
+        let unit = html.ascii_lower(uv.to_owned())
+        return lmp_resolve_unit(p, val, unit)
+    }
+
+    .None
+}
+
+priv fn eval_css_math(
+    raw: str,
+    basis: Option<f32>,
+    em_font: f32,
+    root_font: f32,
+    vw: f32,
+    vh: f32,
+) -> Option<f32> {
+    let s = raw.trim()
+    let lw = html.ascii_lower(s)
+    if !is_css_math_expr(lw) { return .None }
+    let p = LayoutMathParser {
+        src: s
+        basis: match basis {
+            .Some(b) => .Some(b.to_f64())
+            .None => .None
+        }
+        em_font: em_font.to_f64()
+        root_font: root_font.to_f64()
+        vw: vw.to_f64()
+        vh: vh.to_f64()
+    }
+    let .Some(v) = lmp_parse_primary(mut p) else { return .None }
+    lmp_skip_ws(mut p)
+    if p.pos != p.src.len() { return .None }
+    let res = v.to_f32()
+    if !std.f32.is_finite(res) { return .None }
+    .Some(res)
+}
+
+priv fn eval_opt_math(
+    raw: Option<str>,
+    basis: Option<f32>,
+    em_font: f32,
+    extras: LayoutExtras,
+) -> Option<f32> {
+    let .Some(expr) = raw else { return .None }
+    eval_css_math(expr, basis, em_font, extras.root_font, extras.viewport_width, extras.viewport_height)
+}
+
+priv fn eval_fit_content_limit(
+    raw_fit: str,
+    basis: Option<f32>,
+    em_font: f32,
+    extras: LayoutExtras,
+) -> Option<f32> {
+    let t = raw_fit.trim()
+    let lw = html.ascii_lower(t)
+    if !is_css_fit_content_expr(lw) { return .None }
+    let iv: view str = t[12..(t.len() - 1)]
+    let inner = iv.to_owned().trim()
+    let ilw = html.ascii_lower(inner)
+    if is_css_math_expr(ilw) {
+        return eval_css_math(inner, basis, em_font, extras.root_font, extras.viewport_width, extras.viewport_height)
+    }
+    if parse_hint_pct(inner) is .Some(pct) {
+        return match basis {
+            .Some(b) => .Some(b * pct / 100.0)
+            .None => .None
+        }
+    }
+    parse_extra_length(inner, em_font, extras.root_font)
+}
+
+priv fn parse_flex_wrap_token(tok_lower: str) -> Option<FlexWrapMode> {
+    if tok_lower == "nowrap" { return .Some(.NoWrap) }
+    if tok_lower == "wrap" { return .Some(.Wrap) }
+    if tok_lower == "wrap-reverse" { return .Some(.WrapReverse) }
+    if tok_lower == "balance" { return .Some(.Balance) }
+    if tok_lower == "balance-reverse" { return .Some(.BalanceReverse) }
+    .None
+}
+
+priv fn parse_contain_value(val_lower: str) -> Option<ContainFlags> {
+    if val_lower == "none" || val_lower == "initial" || val_lower == "unset" || val_lower == "revert" {
+        return .Some(ContainFlags {})
+    }
+    if val_lower == "strict" {
+        return .Some(ContainFlags { size: true, inline_size: true, layout: true, paint: true })
+    }
+    if val_lower == "content" {
+        return .Some(ContainFlags { size: false, inline_size: false, layout: true, paint: true })
+    }
+    let toks = split_ws_balanced(val_lower)
+    if toks.is_empty() { return .None }
+    let flags = ContainFlags {}
+    let valid = for tok in toks {
+        if tok == "size" {
+            flags.size = true
+            flags.inline_size = true
+        } else if tok == "inline-size" {
+            flags.inline_size = true
+        } else if tok == "layout" {
+            flags.layout = true
+        } else if tok == "paint" {
+            flags.paint = true
+        } else if tok == "style" {
+            // valid keyword; no box-sizing impact
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if valid { .Some(flags) } else { .None }
+}
+
+priv fn is_extra_layout_prop(
+    prop: str,
+    val_lower: str,
+    track_table_reset: bool,
+    track_display_all: bool,
+    track_flex_dir_all: bool,
+    track_sizing_math: bool,
+) -> bool {
     if prop == "grid-template-columns"
         || prop == "grid-template-rows"
         || prop == "grid-template"
@@ -998,6 +1488,9 @@ priv fn is_extra_layout_prop(prop: str, val_lower: str, track_table_reset: bool,
         || prop == "grid-column-gap"
         || prop == "grid-gap"
         || prop == "border-collapse"
+        || prop == "flex-wrap"
+        || prop == "flex-flow"
+        || prop == "contain"
     {
         return true
     }
@@ -1016,17 +1509,43 @@ priv fn is_extra_layout_prop(prop: str, val_lower: str, track_table_reset: bool,
     if prop == "clip" || prop == "clip-path" {
         return true
     }
-    if (prop == "max-width" || prop == "max-inline-size")
-        && (val_lower.starts_with("fit-content(") || val_lower.ends_with("%"))
+    if prop == "width" || prop == "inline-size"
+        || prop == "min-width" || prop == "min-inline-size"
+        || prop == "max-width" || prop == "max-inline-size"
+        || prop == "height" || prop == "block-size"
+        || prop == "min-height" || prop == "min-block-size"
+        || prop == "max-height" || prop == "max-block-size"
+        || prop == "flex-basis"
     {
-        return true
+        if track_sizing_math || is_css_math_expr(val_lower) || is_css_fit_content_expr(val_lower) {
+            return true
+        }
+        if (prop == "max-width" || prop == "max-inline-size") && val_lower.ends_with("%") {
+            return true
+        }
+    }
+    if prop == "padding" || prop == "padding-left" || prop == "padding-right"
+        || prop == "padding-top" || prop == "padding-bottom"
+        || prop == "padding-inline" || prop == "padding-inline-start" || prop == "padding-inline-end"
+        || prop == "padding-block" || prop == "padding-block-start" || prop == "padding-block-end"
+    {
+        if track_sizing_math || val_lower.contains("calc(") || val_lower.contains("min(")
+            || val_lower.contains("max(") || val_lower.contains("clamp(")
+        {
+            return true
+        }
     }
     if prop == "margin" || prop == "margin-left" || prop == "margin-right"
         || prop == "margin-top" || prop == "margin-bottom"
         || prop == "margin-inline" || prop == "margin-inline-start" || prop == "margin-inline-end"
         || prop == "margin-block" || prop == "margin-block-start" || prop == "margin-block-end"
     {
-        if track_table_reset || val_lower.contains("auto") { return true }
+        if track_table_reset || track_sizing_math || val_lower.contains("auto")
+            || val_lower.contains("calc(") || val_lower.contains("min(")
+            || val_lower.contains("max(") || val_lower.contains("clamp(")
+        {
+            return true
+        }
     }
     if track_table_reset && (prop == "border" || prop == "border-width"
         || prop == "border-top" || prop == "border-right" || prop == "border-bottom" || prop == "border-left"
@@ -1129,6 +1648,25 @@ priv fn apply_extra_decl(
     let lw = html.ascii_lower(trimmed)
     if prop == "flex-direction" {
         ex.flex_reverse = lw == "row-reverse" || lw == "column-reverse"
+    } else if prop == "flex-wrap" {
+        if parse_flex_wrap_token(lw) is .Some(wm) {
+            ex.flex_wrap_mode = .Some(wm)
+        }
+    } else if prop == "flex-flow" {
+        let toks = split_ws_balanced(lw)
+        for tok in toks {
+            if tok == "row-reverse" || tok == "column-reverse" {
+                ex.flex_reverse = true
+            } else if tok == "row" || tok == "column" {
+                ex.flex_reverse = false
+            } else if parse_flex_wrap_token(tok) is .Some(wm) {
+                ex.flex_wrap_mode = .Some(wm)
+            }
+        }
+    } else if prop == "contain" {
+        if parse_contain_value(lw) is .Some(cf) {
+            ex.contain = cf
+        }
     } else if prop == "display" {
         ex.display_grid = lw == "grid" || lw == "block grid"
         ex.display_inline_grid = lw == "inline-grid" || lw == "inline grid"
@@ -1145,14 +1683,28 @@ priv fn apply_extra_decl(
     } else if prop == "row-gap" || prop == "grid-row-gap" {
         if lw == "normal" {
             ex.row_gap = .Some(0.0)
+            ex.raw_row_gap_math = .None
+        } else if is_css_math_expr(lw) {
+            ex.raw_row_gap_math = .Some(trimmed.clone())
+            ex.row_gap = .None
         } else if parse_extra_length(trimmed, em_font, root_font) is .Some(px) {
-            if px >= 0.0 { ex.row_gap = .Some(px) }
+            if px >= 0.0 {
+                ex.row_gap = .Some(px)
+                ex.raw_row_gap_math = .None
+            }
         }
     } else if prop == "column-gap" || prop == "grid-column-gap" {
         if lw == "normal" {
             ex.col_gap = .Some(0.0)
+            ex.raw_col_gap_math = .None
+        } else if is_css_math_expr(lw) {
+            ex.raw_col_gap_math = .Some(trimmed.clone())
+            ex.col_gap = .None
         } else if parse_extra_length(trimmed, em_font, root_font) is .Some(px) {
-            if px >= 0.0 { ex.col_gap = .Some(px) }
+            if px >= 0.0 {
+                ex.col_gap = .Some(px)
+                ex.raw_col_gap_math = .None
+            }
         }
     } else if prop == "gap" || prop == "grid-gap" {
         let toks = split_ws_balanced(trimmed)
@@ -1161,18 +1713,41 @@ priv fn apply_extra_decl(
             if t0l == "normal" {
                 ex.row_gap = .Some(0.0)
                 ex.col_gap = .Some(0.0)
+                ex.raw_row_gap_math = .None
+                ex.raw_col_gap_math = .None
+            } else if is_css_math_expr(t0l) {
+                ex.raw_row_gap_math = .Some(toks[0].clone())
+                ex.raw_col_gap_math = .Some(toks[0].clone())
+                ex.row_gap = .None
+                ex.col_gap = .None
             } else if parse_extra_length(toks[0], em_font, root_font) is .Some(px) {
                 if px >= 0.0 {
                     ex.row_gap = .Some(px)
                     ex.col_gap = .Some(px)
+                    ex.raw_row_gap_math = .None
+                    ex.raw_col_gap_math = .None
                 }
             }
         } else if toks.len() >= 2 {
-            if parse_extra_length(toks[0], em_font, root_font) is .Some(rp) {
-                if rp >= 0.0 { ex.row_gap = .Some(rp) }
+            let t0l = html.ascii_lower(toks[0])
+            let t1l = html.ascii_lower(toks[1])
+            if is_css_math_expr(t0l) {
+                ex.raw_row_gap_math = .Some(toks[0].clone())
+                ex.row_gap = .None
+            } else if parse_extra_length(toks[0], em_font, root_font) is .Some(rp) {
+                if rp >= 0.0 {
+                    ex.row_gap = .Some(rp)
+                    ex.raw_row_gap_math = .None
+                }
             }
-            if parse_extra_length(toks[1], em_font, root_font) is .Some(cp) {
-                if cp >= 0.0 { ex.col_gap = .Some(cp) }
+            if is_css_math_expr(t1l) {
+                ex.raw_col_gap_math = .Some(toks[1].clone())
+                ex.col_gap = .None
+            } else if parse_extra_length(toks[1], em_font, root_font) is .Some(cp) {
+                if cp >= 0.0 {
+                    ex.col_gap = .Some(cp)
+                    ex.raw_col_gap_math = .None
+                }
             }
         }
     } else if prop == "grid-template-columns" {
@@ -1273,8 +1848,62 @@ priv fn apply_extra_decl(
         if parse_zero_clip_decl(prop, lw) is .Some(cz) {
             ex.clip_zero = cz
         }
+    } else if prop == "width" || prop == "inline-size" {
+        if is_css_math_expr(lw) {
+            ex.raw_width_math = .Some(trimmed.clone())
+            ex.raw_width_fit = .None
+        } else if is_css_fit_content_expr(lw) {
+            ex.raw_width_fit = .Some(trimmed.clone())
+            ex.raw_width_math = .None
+        } else {
+            ex.raw_width_math = .None
+            ex.raw_width_fit = .None
+        }
+    } else if prop == "min-width" || prop == "min-inline-size" {
+        if is_css_math_expr(lw) {
+            ex.raw_min_width_math = .Some(trimmed.clone())
+            ex.raw_min_width_fit = .None
+        } else if is_css_fit_content_expr(lw) {
+            ex.raw_min_width_fit = .Some(trimmed.clone())
+            ex.raw_min_width_math = .None
+        } else {
+            ex.raw_min_width_math = .None
+            ex.raw_min_width_fit = .None
+        }
+    } else if prop == "height" || prop == "block-size" {
+        if is_css_math_expr(lw) {
+            ex.raw_height_math = .Some(trimmed.clone())
+        } else {
+            ex.raw_height_math = .None
+        }
+    } else if prop == "min-height" || prop == "min-block-size" {
+        if is_css_math_expr(lw) {
+            ex.raw_min_height_math = .Some(trimmed.clone())
+        } else {
+            ex.raw_min_height_math = .None
+        }
+    } else if prop == "max-height" || prop == "max-block-size" {
+        if is_css_math_expr(lw) {
+            ex.raw_max_height_math = .Some(trimmed.clone())
+        } else {
+            ex.raw_max_height_math = .None
+        }
+    } else if prop == "flex-basis" {
+        if is_css_math_expr(lw) {
+            ex.raw_flex_basis_math = .Some(trimmed.clone())
+        } else {
+            ex.raw_flex_basis_math = .None
+        }
     } else if prop == "max-width" || prop == "max-inline-size" {
-        if lw.starts_with("fit-content(") && lw.ends_with(")") && lw.len() > 13 {
+        if is_css_math_expr(lw) {
+            ex.raw_max_width_math = .Some(trimmed.clone())
+            ex.raw_max_width_fit = .None
+            ex.max_width_fit_limit = .None
+            ex.max_width_fit_pct = .None
+            ex.max_width_pct = .None
+        } else if is_css_fit_content_expr(lw) {
+            ex.raw_max_width_math = .None
+            ex.raw_max_width_fit = .Some(trimmed.clone())
             let iv: view str = trimmed[12..(trimmed.len() - 1)]
             let inner = iv.to_owned().trim()
             if parse_hint_pct(inner) is .Some(p) {
@@ -1286,66 +1915,175 @@ priv fn apply_extra_decl(
             }
             ex.max_width_pct = .None
         } else if parse_hint_pct(trimmed) is .Some(p) {
+            ex.raw_max_width_math = .None
+            ex.raw_max_width_fit = .None
             ex.max_width_pct = .Some(p)
         } else {
+            ex.raw_max_width_math = .None
+            ex.raw_max_width_fit = .None
             ex.max_width_pct = .None
+        }
+    } else if prop == "padding" {
+        let toks = split_ws_balanced(trimmed)
+        if toks.len() == 1 {
+            let v0 = opt_css_math(toks[0])
+            ex.raw_padding_top_math = v0.clone()
+            ex.raw_padding_right_math = v0.clone()
+            ex.raw_padding_bottom_math = v0.clone()
+            ex.raw_padding_left_math = move v0
+        } else if toks.len() == 2 {
+            let v0 = opt_css_math(toks[0])
+            let v1 = opt_css_math(toks[1])
+            ex.raw_padding_top_math = v0.clone()
+            ex.raw_padding_bottom_math = move v0
+            ex.raw_padding_left_math = v1.clone()
+            ex.raw_padding_right_math = move v1
+        } else if toks.len() == 3 {
+            let v1 = opt_css_math(toks[1])
+            ex.raw_padding_top_math = opt_css_math(toks[0])
+            ex.raw_padding_left_math = v1.clone()
+            ex.raw_padding_right_math = move v1
+            ex.raw_padding_bottom_math = opt_css_math(toks[2])
+        } else if toks.len() >= 4 {
+            ex.raw_padding_top_math = opt_css_math(toks[0])
+            ex.raw_padding_right_math = opt_css_math(toks[1])
+            ex.raw_padding_bottom_math = opt_css_math(toks[2])
+            ex.raw_padding_left_math = opt_css_math(toks[3])
+        }
+    } else if prop == "padding-left" || prop == "padding-inline-start" {
+        ex.raw_padding_left_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
+    } else if prop == "padding-right" || prop == "padding-inline-end" {
+        ex.raw_padding_right_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
+    } else if prop == "padding-top" || prop == "padding-block-start" {
+        ex.raw_padding_top_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
+    } else if prop == "padding-bottom" || prop == "padding-block-end" {
+        ex.raw_padding_bottom_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
+    } else if prop == "padding-inline" {
+        let toks = split_ws_balanced(trimmed)
+        if toks.len() == 1 {
+            let m0: Option<str> = if is_css_math_expr(html.ascii_lower(toks[0])) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_padding_left_math = m0.clone()
+            ex.raw_padding_right_math = move m0
+        } else if toks.len() >= 2 {
+            ex.raw_padding_left_math = if is_css_math_expr(html.ascii_lower(toks[0])) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_padding_right_math = if is_css_math_expr(html.ascii_lower(toks[1])) { .Some(toks[1].clone()) } else { .None }
+        }
+    } else if prop == "padding-block" {
+        let toks = split_ws_balanced(trimmed)
+        if toks.len() == 1 {
+            let m0: Option<str> = if is_css_math_expr(html.ascii_lower(toks[0])) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_padding_top_math = m0.clone()
+            ex.raw_padding_bottom_math = move m0
+        } else if toks.len() >= 2 {
+            ex.raw_padding_top_math = if is_css_math_expr(html.ascii_lower(toks[0])) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_padding_bottom_math = if is_css_math_expr(html.ascii_lower(toks[1])) { .Some(toks[1].clone()) } else { .None }
         }
     } else if prop == "margin" {
         if is_table { ex.has_author_margin = true }
-        let toks = split_ws_balanced(lw)
+        let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
-            let a = toks[0] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            let a = l0 == "auto"
             ex.margin_top_auto = a
             ex.margin_right_auto = a
             ex.margin_bottom_auto = a
             ex.margin_left_auto = a
+            let m0: Option<str> = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_top_math = m0.clone()
+            ex.raw_margin_right_math = m0.clone()
+            ex.raw_margin_bottom_math = m0.clone()
+            ex.raw_margin_left_math = move m0
         } else if toks.len() == 2 {
-            ex.margin_top_auto = toks[0] == "auto"
-            ex.margin_bottom_auto = toks[0] == "auto"
-            ex.margin_left_auto = toks[1] == "auto"
-            ex.margin_right_auto = toks[1] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            let l1 = html.ascii_lower(toks[1])
+            ex.margin_top_auto = l0 == "auto"
+            ex.margin_bottom_auto = l0 == "auto"
+            ex.margin_left_auto = l1 == "auto"
+            ex.margin_right_auto = l1 == "auto"
+            let m0: Option<str> = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            let m1: Option<str> = if is_css_math_expr(l1) { .Some(toks[1].clone()) } else { .None }
+            ex.raw_margin_top_math = m0.clone()
+            ex.raw_margin_bottom_math = move m0
+            ex.raw_margin_left_math = m1.clone()
+            ex.raw_margin_right_math = move m1
         } else if toks.len() == 3 {
-            ex.margin_top_auto = toks[0] == "auto"
-            ex.margin_left_auto = toks[1] == "auto"
-            ex.margin_right_auto = toks[1] == "auto"
-            ex.margin_bottom_auto = toks[2] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            let l1 = html.ascii_lower(toks[1])
+            let l2 = html.ascii_lower(toks[2])
+            ex.margin_top_auto = l0 == "auto"
+            ex.margin_left_auto = l1 == "auto"
+            ex.margin_right_auto = l1 == "auto"
+            ex.margin_bottom_auto = l2 == "auto"
+            let m1: Option<str> = if is_css_math_expr(l1) { .Some(toks[1].clone()) } else { .None }
+            ex.raw_margin_top_math = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_left_math = m1.clone()
+            ex.raw_margin_right_math = move m1
+            ex.raw_margin_bottom_math = if is_css_math_expr(l2) { .Some(toks[2].clone()) } else { .None }
         } else if toks.len() >= 4 {
-            ex.margin_top_auto = toks[0] == "auto"
-            ex.margin_right_auto = toks[1] == "auto"
-            ex.margin_bottom_auto = toks[2] == "auto"
-            ex.margin_left_auto = toks[3] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            let l1 = html.ascii_lower(toks[1])
+            let l2 = html.ascii_lower(toks[2])
+            let l3 = html.ascii_lower(toks[3])
+            ex.margin_top_auto = l0 == "auto"
+            ex.margin_right_auto = l1 == "auto"
+            ex.margin_bottom_auto = l2 == "auto"
+            ex.margin_left_auto = l3 == "auto"
+            ex.raw_margin_top_math = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_right_math = if is_css_math_expr(l1) { .Some(toks[1].clone()) } else { .None }
+            ex.raw_margin_bottom_math = if is_css_math_expr(l2) { .Some(toks[2].clone()) } else { .None }
+            ex.raw_margin_left_math = if is_css_math_expr(l3) { .Some(toks[3].clone()) } else { .None }
         }
     } else if prop == "margin-left" || prop == "margin-inline-start" {
         if is_table { ex.has_author_margin = true }
         ex.margin_left_auto = lw == "auto"
+        ex.raw_margin_left_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-right" || prop == "margin-inline-end" {
         if is_table { ex.has_author_margin = true }
         ex.margin_right_auto = lw == "auto"
+        ex.raw_margin_right_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-top" || prop == "margin-block-start" {
         if is_table { ex.has_author_margin = true }
         ex.margin_top_auto = lw == "auto"
+        ex.raw_margin_top_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-bottom" || prop == "margin-block-end" {
         if is_table { ex.has_author_margin = true }
         ex.margin_bottom_auto = lw == "auto"
+        ex.raw_margin_bottom_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-inline" {
         if is_table { ex.has_author_margin = true }
-        let toks = split_ws_balanced(lw)
+        let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
-            ex.margin_left_auto = toks[0] == "auto"
-            ex.margin_right_auto = toks[0] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            ex.margin_left_auto = l0 == "auto"
+            ex.margin_right_auto = l0 == "auto"
+            let m0: Option<str> = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_left_math = m0.clone()
+            ex.raw_margin_right_math = move m0
         } else if toks.len() >= 2 {
-            ex.margin_left_auto = toks[0] == "auto"
-            ex.margin_right_auto = toks[1] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            let l1 = html.ascii_lower(toks[1])
+            ex.margin_left_auto = l0 == "auto"
+            ex.margin_right_auto = l1 == "auto"
+            ex.raw_margin_left_math = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_right_math = if is_css_math_expr(l1) { .Some(toks[1].clone()) } else { .None }
         }
     } else if prop == "margin-block" {
         if is_table { ex.has_author_margin = true }
-        let toks = split_ws_balanced(lw)
+        let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
-            ex.margin_top_auto = toks[0] == "auto"
-            ex.margin_bottom_auto = toks[0] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            ex.margin_top_auto = l0 == "auto"
+            ex.margin_bottom_auto = l0 == "auto"
+            let m0: Option<str> = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_top_math = m0.clone()
+            ex.raw_margin_bottom_math = move m0
         } else if toks.len() >= 2 {
-            ex.margin_top_auto = toks[0] == "auto"
-            ex.margin_bottom_auto = toks[1] == "auto"
+            let l0 = html.ascii_lower(toks[0])
+            let l1 = html.ascii_lower(toks[1])
+            ex.margin_top_auto = l0 == "auto"
+            ex.margin_bottom_auto = l1 == "auto"
+            ex.raw_margin_top_math = if is_css_math_expr(l0) { .Some(toks[0].clone()) } else { .None }
+            ex.raw_margin_bottom_math = if is_css_math_expr(l1) { .Some(toks[1].clone()) } else { .None }
         }
     }
 }
@@ -1447,6 +2185,7 @@ priv fn build_layout_extras(
     let track_table_reset = false
     let track_display_all = false
     let track_flex_dir_all = false
+    let track_sizing_math = false
     for sid in style_nodes {
         let raw_css = dom.text_content(sid)
         let stripped = strip_css_comments(raw_css)
@@ -1455,6 +2194,14 @@ priv fn build_layout_extras(
             track_display_all = true
         }
         if contains_ascii_ci_layout(stripped, "reverse") { track_flex_dir_all = true }
+        if contains_ascii_ci_layout(stripped, "calc(")
+            || contains_ascii_ci_layout(stripped, "min(")
+            || contains_ascii_ci_layout(stripped, "max(")
+            || contains_ascii_ci_layout(stripped, "clamp(")
+            || contains_ascii_ci_layout(stripped, "fit-content(")
+        {
+            track_sizing_math = true
+        }
         extract_raw_css_rules(stripped, media, mut raw_rules)
     }
 
@@ -1466,7 +2213,7 @@ priv fn build_layout_extras(
     let sel_to_kept: Vec<u64> = []
 
     for rule in raw_rules {
-        if !body_may_have_extra_prop(rule.body, track_table_reset) { continue }
+        if !body_may_have_extra_prop(rule.body, track_table_reset, track_sizing_math) { continue }
         let decls = css.parse_declarations(rule.body)
         let kept: Vec<css.Declaration> = []
         let has_special_disp = false
@@ -1474,7 +2221,7 @@ priv fn build_layout_extras(
         for d in decls {
             let pl = ascii_lower_fast_layout(d.property)
             let vl = ascii_lower_fast_layout(d.value.trim())
-            if is_extra_layout_prop(pl, vl, track_table_reset, track_display_all, track_flex_dir_all) {
+            if is_extra_layout_prop(pl, vl, track_table_reset, track_display_all, track_flex_dir_all, track_sizing_math) {
                 if pl == "display" && is_special_display_value(vl) {
                     has_special_disp = true
                     reset_only = false
@@ -1598,12 +2345,12 @@ priv fn build_layout_extras(
                     if contains_ascii_ci_layout(raw_st, "clear") {
                         node_clear = clear_mode_from_style(raw_st)
                     }
-                    if body_may_have_extra_prop(raw_st, true) {
+                    if body_may_have_extra_prop(raw_st, true, true) {
                         let decls = css.parse_declarations(raw_st)
                         let any_extra = for d in decls {
                             let pl = html.ascii_lower(d.property)
                             let vl = html.ascii_lower(d.value.trim())
-                            if is_extra_layout_prop(pl, vl, true, true, true) { break true }
+                            if is_extra_layout_prop(pl, vl, true, true, true, true) { break true }
                         } else {
                             false
                         }
@@ -1622,7 +2369,7 @@ priv fn build_layout_extras(
                             for d in decls {
                                 let pl = html.ascii_lower(d.property)
                                 let vl = html.ascii_lower(d.value.trim())
-                                if is_extra_layout_prop(pl, vl, true, true, true) {
+                                if is_extra_layout_prop(pl, vl, true, true, true, true) {
                                     seq += 1
                                     per_node_lists[list_i].push(MatchedExtraDecl {
                                         important: d.important
@@ -1691,6 +2438,9 @@ priv fn build_layout_extras(
         has_any_inline_style
         has_any_clear
         has_any_shadow_or_slot
+        viewport_width
+        viewport_height: 600.0
+        root_font
     }
 }
 
@@ -1741,6 +2491,18 @@ pub fn build_display_doc_with_metrics(
     viewport_width: f32,
     metrics: FontMetricsSpec,
 ) -> DisplayDoc {
+    let pair = build_display_doc_internal(dom, styles, url, viewport_width, metrics, true)
+    pair.0
+}
+
+priv fn build_display_doc_internal(
+    dom: html.Arena,
+    styles: css.Tree,
+    url: std.url.Url,
+    viewport_width: f32,
+    metrics: FontMetricsSpec,
+    use_cache: bool,
+) -> (DisplayDoc, LayoutCacheStats) {
     let scan = scan_doc_info(dom)
     let base_url = match scan.base_opt {
         .Some(bid) => match dom.get_element_attr(bid, "href") {
@@ -1823,6 +2585,7 @@ pub fn build_display_doc_with_metrics(
                 || bst.position != .Static
                 || bst.display == .Flex
                 || is_grid_container(bst, bex)
+                || bex.has_box_effect()
                 || (bst.background.is_some() && !body_bg_propagated)
                 || is_interactive_dom_node(dom, bid)
         } else {
@@ -1868,6 +2631,7 @@ pub fn build_display_doc_with_metrics(
                 || hst.height.is_some()
                 || hst.height_mode != .Auto
                 || hst.position != .Static
+                || hex.has_box_effect()
             if html_needs_box {
                 hst.background = .None
                 let html_kids: Vec<BlockId> = if !body_needs_box && (hst.display == .Flex || is_grid_container(hst, hex)) && after_body.len() > 1 {
@@ -1909,6 +2673,7 @@ pub fn build_display_doc_with_metrics(
 
     let extras = move b.extras
     let blocks = move b.blocks
+    let cache = LayoutCache.new(blocks.len(), use_cache)
     let root_abs: Vec<DeferredPos> = []
     let root_fixed: Vec<DeferredPos> = []
     let stack_res = solve_vertical_stack(
@@ -1923,6 +2688,7 @@ pub fn build_display_doc_with_metrics(
         true,
         false,
         metrics,
+        mut cache,
         mut root_abs,
         mut root_fixed,
     )
@@ -1940,6 +2706,7 @@ pub fn build_display_doc_with_metrics(
             viewport_width,
             abs_cb_h,
             metrics,
+            mut cache,
             mut root_fixed,
         )
     }
@@ -1958,6 +2725,7 @@ pub fn build_display_doc_with_metrics(
                 viewport_width,
                 fixed_cb_h,
                 metrics,
+                mut cache,
                 mut root_fixed,
             )
             if had_zero_content_h {
@@ -1967,7 +2735,8 @@ pub fn build_display_doc_with_metrics(
         }
     }
 
-    DisplayDoc {
+    let stats = cache.stats
+    let doc = DisplayDoc {
         url: url.clone()
         title
         viewport_width
@@ -1984,6 +2753,7 @@ pub fn build_display_doc_with_metrics(
         canvas_background
         font_metrics: metrics
     }
+    (doc, stats)
 }
 
 priv fn is_hidden_node(dom: html.Arena, styles: css.Tree, id: html.NodeId) -> bool {
@@ -3347,7 +4117,7 @@ priv fn is_empty_box_worth_keeping(
         return true
     }
     let ex = get_layout_extra(extras, id)
-    if ex.display_inline_block || ex.display_grid || ex.display_inline_grid {
+    if ex.display_inline_block || ex.display_grid || ex.display_inline_grid || ex.has_box_effect() {
         return true
     }
     let hints = get_inline_hints(extras, id)
@@ -3577,6 +4347,7 @@ priv fn build_block_in(
             || st.max_height.is_some()
             || st.max_height_mode != .Auto
             || is_grid
+            || ex.has_box_effect()
             || st.display == .Flex
             || st.gap > 0.0
             || st.overflow != .Visible
@@ -4694,6 +5465,160 @@ priv struct IntrinsicWidths {
     max_w: f32
 }
 
+@derive(Copy, Eq)
+priv enum CacheAvail {
+    Definite(f32)
+    MinContent
+    MaxContent
+}
+
+@derive(Copy, Eq)
+priv struct CacheEntry {
+    valid: bool = false
+    known_w: Option<f32> = .None
+    known_h: Option<f32> = .None
+    avail_w: CacheAvail = .MaxContent
+    avail_h: CacheAvail = .MaxContent
+    out_w: f32 = 0.0
+    out_h: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+priv struct LayoutCacheStats {
+    hits: u64 = 0
+    misses: u64 = 0
+}
+
+priv struct LayoutCache {
+    enabled: bool = true
+    node_count: u64 = 0
+    // 9 slots per node, matching Taffy's 3x3 (known/available width x height) slot cache.
+    slots: Vec<CacheEntry> = []
+    intrinsic_valid: Vec<bool> = []
+    intrinsic_vals: Vec<IntrinsicWidths> = []
+    stats: LayoutCacheStats = LayoutCacheStats {}
+}
+
+priv fn LayoutCache.new(node_count: u64, enabled: bool) -> LayoutCache {
+    if !enabled || node_count == 0 {
+        return LayoutCache { enabled, node_count }
+    }
+    let total_slots = node_count * 9
+    let slots: Vec<CacheEntry> = Vec.with_capacity(total_slots)
+    for _ in 0..total_slots { slots.push(CacheEntry {}) }
+    let intrinsic_valid: Vec<bool> = Vec.with_capacity(node_count)
+    let intrinsic_vals: Vec<IntrinsicWidths> = Vec.with_capacity(node_count)
+    for _ in 0..node_count {
+        intrinsic_valid.push(false)
+        intrinsic_vals.push(IntrinsicWidths { min_w: 0.0, max_w: 0.0 })
+    }
+    LayoutCache {
+        enabled: true
+        node_count
+        slots
+        intrinsic_valid
+        intrinsic_vals
+    }
+}
+
+priv fn compute_cache_slot(
+    known_w: Option<f32>,
+    known_h: Option<f32>,
+    avail_w: CacheAvail,
+    avail_h: CacheAvail,
+) -> u64 {
+    let w_idx: u64 = if known_w.is_some() {
+        0
+    } else {
+        match avail_w {
+            .Definite(_) => 0
+            .MinContent => 1
+            .MaxContent => 2
+        }
+    }
+    let h_idx: u64 = if known_h.is_some() {
+        0
+    } else {
+        match avail_h {
+            .Definite(_) => 0
+            .MinContent => 1
+            .MaxContent => 2
+        }
+    }
+    w_idx * 3 + h_idx
+}
+
+priv fn cache_get_entry(
+    mut cache: LayoutCache,
+    bid: BlockId,
+    known_w: Option<f32>,
+    known_h: Option<f32>,
+    avail_w: CacheAvail,
+    avail_h: CacheAvail,
+) -> Option<(f32, f32)> {
+    if !cache.enabled { return .None }
+    let idx = bid.index()
+    if idx >= cache.node_count { return .None }
+    let slot = idx * 9 + compute_cache_slot(known_w, known_h, avail_w, avail_h)
+    let entry = cache.slots[slot]
+    if entry.valid
+        && entry.known_w == known_w
+        && entry.known_h == known_h
+        && entry.avail_w == avail_w
+        && entry.avail_h == avail_h
+    {
+        cache.stats.hits += 1
+        return .Some((entry.out_w, entry.out_h))
+    }
+    cache.stats.misses += 1
+    .None
+}
+
+priv fn cache_store_entry(
+    mut cache: LayoutCache,
+    bid: BlockId,
+    known_w: Option<f32>,
+    known_h: Option<f32>,
+    avail_w: CacheAvail,
+    avail_h: CacheAvail,
+    out_w: f32,
+    out_h: f32,
+) {
+    if !cache.enabled { return }
+    let idx = bid.index()
+    if idx >= cache.node_count { return }
+    let slot = idx * 9 + compute_cache_slot(known_w, known_h, avail_w, avail_h)
+    cache.slots[slot] = CacheEntry {
+        valid: true
+        known_w
+        known_h
+        avail_w
+        avail_h
+        out_w
+        out_h
+    }
+}
+
+priv fn cache_get_intrinsic(mut cache: LayoutCache, bid: BlockId) -> Option<IntrinsicWidths> {
+    if !cache.enabled { return .None }
+    let idx = bid.index()
+    if idx >= cache.node_count { return .None }
+    if cache.intrinsic_valid[idx] {
+        cache.stats.hits += 1
+        return .Some(cache.intrinsic_vals[idx])
+    }
+    cache.stats.misses += 1
+    .None
+}
+
+priv fn cache_store_intrinsic(mut cache: LayoutCache, bid: BlockId, iw: IntrinsicWidths) {
+    if !cache.enabled { return }
+    let idx = bid.index()
+    if idx >= cache.node_count { return }
+    cache.intrinsic_valid[idx] = true
+    cache.intrinsic_vals[idx] = iw
+}
+
 priv fn measure_text_min_word_width(
     text: str,
     runs: Vec<TextRun>,
@@ -4720,39 +5645,64 @@ priv fn measure_intrinsic_widths(
     extras: LayoutExtras,
     bid: BlockId,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
 ) -> IntrinsicWidths {
+    if cache_get_intrinsic(mut cache, bid) is .Some(cached) {
+        return cached
+    }
     let idx = bid.index()
     let st = blocks[idx].style
     let tag = blocks[idx].tag
     let extra = get_layout_extra(extras, blocks[idx].dom_id)
     let hints = get_inline_hints(extras, blocks[idx].dom_id)
-    let ml = hints.calc_margin_left ?? st.margin.left
-    let mr = hints.calc_margin_right ?? st.margin.right
+    let ml = eval_opt_math(extra.raw_margin_left_math, .None, st.font_size, extras)
+        ?? (hints.calc_margin_left ?? st.margin.left)
+    let mr = eval_opt_math(extra.raw_margin_right_math, .None, st.font_size, extras)
+        ?? (hints.calc_margin_right ?? st.margin.right)
     let hm = ml + mr
-    let h_extras = style_h_extras(st)
+    let pl = f32_max(eval_opt_math(extra.raw_padding_left_math, .None, st.font_size, extras) ?? st.padding.left, 0.0)
+    let pr = f32_max(eval_opt_math(extra.raw_padding_right_math, .None, st.font_size, extras) ?? st.padding.right, 0.0)
+    let h_extras = pl + pr + style_border_left(st) + style_border_right(st)
 
-    if st.width is .Some(w) {
+    let exp_w_opt: Option<f32> = match eval_opt_math(extra.raw_width_math, .None, st.font_size, extras) {
+        .Some(mw) => .Some(mw)
+        .None => st.width
+    }
+    let exp_max_w_opt: Option<f32> = match eval_opt_math(extra.raw_max_width_math, .None, st.font_size, extras) {
+        .Some(mw) => .Some(mw)
+        .None => st.max_width
+    }
+    let exp_min_w_opt: Option<f32> = match eval_opt_math(extra.raw_min_width_math, .None, st.font_size, extras) {
+        .Some(mw) => .Some(mw)
+        .None => st.min_width
+    }
+
+    if exp_w_opt is .Some(w) {
         let bw = resolve_box_width(tag, st, f32_max(w, 0.0))
-        if st.max_width is .Some(mw) {
+        if exp_max_w_opt is .Some(mw) {
             if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
         }
-        if st.min_width is .Some(mnw) {
+        if exp_min_w_opt is .Some(mnw) {
             if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
         }
-        return IntrinsicWidths {
+        let res = IntrinsicWidths {
             min_w: f32_max(bw + hm, 0.0)
             max_w: bw + hm
         }
+        cache_store_intrinsic(mut cache, bid, res)
+        return res
     }
 
     let inner_min: f32 = 0.0
     let inner_max: f32 = 0.0
-    if is_grid_container(st, extra) {
+    if extra.contain.size || extra.contain.inline_size {
+        // CSS Containment: size / inline-size containment sizes intrinsically as if empty.
+    } else if is_grid_container(st, extra) {
         let kids: Vec<BlockId> = match blocks[idx].kind {
             .Container { children } | .FlexRow { children } => children.clone()
             _ => []
         }
-        let giw = measure_grid_intrinsic_widths(blocks, dom, extras, blocks[idx].dom_id, st, extra, kids, metrics)
+        let giw = measure_grid_intrinsic_widths(blocks, dom, extras, blocks[idx].dom_id, st, extra, kids, metrics, mut cache)
         inner_min = giw.min_w
         inner_max = giw.max_w
     } else {
@@ -4804,7 +5754,7 @@ priv fn measure_intrinsic_widths(
                 for c in children {
                     let cst = blocks[c.index()].style
                     if cst.position == .Absolute || cst.position == .Fixed { continue }
-                    let ci = measure_intrinsic_widths(blocks, dom, extras, c, metrics)
+                    let ci = measure_intrinsic_widths(blocks, dom, extras, c, metrics, mut cache)
                     inner_min = f32_max(inner_min, f32_max(ci.min_w, 0.0))
                     if cst.float_mode != .None {
                         float_sum += ci.max_w
@@ -4815,15 +5765,22 @@ priv fn measure_intrinsic_widths(
                 inner_max = f32_max(f32_max(block_max, float_sum), inner_min)
             }
             .FlexRow { children } => {
-                let g = f32_max(st.gap, 0.0)
-                let is_wrap = tag == "__inline_row" || st.flex_wrap
+                let g = f32_max(
+                    eval_opt_math(extra.raw_col_gap_math, .None, st.font_size, extras)
+                        ?? (extra.col_gap ?? st.gap),
+                    0.0,
+                )
+                let is_wrap = tag == "__inline_row" || st.flex_wrap || match extra.flex_wrap_mode {
+                    .Some(.Wrap) | .Some(.WrapReverse) | .Some(.Balance) | .Some(.BalanceReverse) => true
+                    _ => false
+                }
                 let added: u64 = 0
                 let sum_min: f32 = 0.0
                 let sum_max: f32 = 0.0
                 for c in children {
                     let cpos = blocks[c.index()].style.position
                     if cpos == .Absolute || cpos == .Fixed { continue }
-                    let ci = measure_intrinsic_widths(blocks, dom, extras, c, metrics)
+                    let ci = measure_intrinsic_widths(blocks, dom, extras, c, metrics, mut cache)
                     let c_min = f32_max(ci.min_w, 0.0)
                     if is_wrap {
                         inner_min = f32_max(inner_min, c_min)
@@ -4860,24 +5817,26 @@ priv fn measure_intrinsic_widths(
             }
         }
     }
-    if st.min_width is .Some(mnw) {
+    if exp_min_w_opt is .Some(mnw) {
         if mnw > 0.0 {
             let rmn = resolve_box_width(tag, st, mnw)
             box_min = f32_max(box_min, rmn)
             box_max = f32_max(box_max, rmn)
         }
     }
-    if st.max_width is .Some(mw) {
+    if exp_max_w_opt is .Some(mw) {
         if mw > 0.0 {
             let rmw = resolve_box_width(tag, st, mw)
             box_min = f32_min(box_min, rmw)
             box_max = f32_min(box_max, rmw)
         }
     }
-    IntrinsicWidths {
+    let res = IntrinsicWidths {
         min_w: f32_max(box_min + hm, 0.0)
         max_w: box_max + hm
     }
+    cache_store_intrinsic(mut cache, bid, res)
+    res
 }
 
 priv fn resolve_intrinsic_box_width(
@@ -4888,6 +5847,7 @@ priv fn resolve_intrinsic_box_width(
     kind: IntrinsicSize,
     avail_margin_box: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
 ) -> Option<f32> {
     if kind == .None { return .None }
     let idx = bid.index()
@@ -4898,7 +5858,7 @@ priv fn resolve_intrinsic_box_width(
     let hm = ml + mr
     let h_extras = style_h_extras(st)
 
-    let iw = measure_intrinsic_widths(blocks, dom, extras, bid, metrics)
+    let iw = measure_intrinsic_widths(blocks, dom, extras, bid, metrics, mut cache)
     let min_box = f32_max(iw.min_w - hm, h_extras)
     let max_box = f32_max(iw.max_w - hm, min_box)
     match kind {
@@ -5054,6 +6014,7 @@ priv fn solve_vertical_stack(
     enclose_floats: bool,
     collapse_last_mb: bool,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> StackResult {
@@ -5117,10 +6078,10 @@ priv fn solve_vertical_stack(
                     }
                     f32_min(eff + hm, avail_width)
                 } else {
-                    measure_float_shrink_width(blocks, dom, extras, child, avail_width, metrics)
+                    measure_float_shrink_width(blocks, dom, extras, child, avail_width, metrics, mut cache)
                 }
             } else {
-                measure_float_shrink_width(blocks, dom, extras, child, avail_width, metrics)
+                measure_float_shrink_width(blocks, dom, extras, child, avail_width, metrics, mut cache)
             }
 
             loop {
@@ -5155,6 +6116,7 @@ priv fn solve_vertical_stack(
                     used_w,
                     .None,
                     metrics,
+                    mut cache,
                     mut abs_queue,
                     mut fixed_queue,
                 )
@@ -5178,6 +6140,7 @@ priv fn solve_vertical_stack(
                     used_w,
                     .None,
                     metrics,
+                    mut cache,
                     mut abs_queue,
                     mut fixed_queue,
                 )
@@ -5205,7 +6168,9 @@ priv fn solve_vertical_stack(
             continue
         }
 
-        let child_mt = blocks[cidx].style.margin.top
+        let child_ex = get_layout_extra(extras, blocks[cidx].dom_id)
+        let child_mt = eval_opt_math(child_ex.raw_margin_top_math, .Some(avail_width), blocks[cidx].style.font_size, extras)
+            ?? blocks[cidx].style.margin.top
         let gap = if has_prev {
             collapse_margins(prev_mb, child_mt)
         } else {
@@ -5265,6 +6230,7 @@ priv fn solve_vertical_stack(
             avail_width,
             cb_h,
             metrics,
+            mut cache,
             mut abs_queue,
             mut fixed_queue,
         )
@@ -5294,14 +6260,15 @@ priv fn measure_float_shrink_width(
     bid: BlockId,
     avail_w: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
 ) -> f32 {
-    let iw = measure_intrinsic_widths(blocks, dom, extras, bid, metrics)
+    let iw = measure_intrinsic_widths(blocks, dom, extras, bid, metrics, mut cache)
     if iw.max_w > 0.0 {
         let min_w = f32_max(iw.min_w, 0.0)
         let fit = f32_min(iw.max_w, f32_max(min_w, avail_w))
         return f32_min(fit, avail_w)
     }
-    measure_natural_width(blocks, bid, avail_w, metrics)
+    measure_natural_width(blocks, extras, bid, avail_w, metrics, mut cache)
 }
 
 priv fn solve_out_of_flow(
@@ -5314,6 +6281,7 @@ priv fn solve_out_of_flow(
     cb_w: f32,
     cb_h: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut fixed_queue: Vec<DeferredPos>,
 ) {
     let idx = dp.bid.index()
@@ -5325,10 +6293,10 @@ priv fn solve_out_of_flow(
     let auto_mr = hints.margin_right_auto || extra.margin_right_auto
     let auto_mt = hints.margin_top_auto || extra.margin_top_auto
     let auto_mb = hints.margin_bottom_auto || extra.margin_bottom_auto
-    let ml = st.margin.left
-    let mr = st.margin.right
-    let mt = st.margin.top
-    let mb = st.margin.bottom
+    let ml = eval_opt_math(extra.raw_margin_left_math, .Some(cb_w), st.font_size, extras) ?? st.margin.left
+    let mr = eval_opt_math(extra.raw_margin_right_math, .Some(cb_w), st.font_size, extras) ?? st.margin.right
+    let mt = eval_opt_math(extra.raw_margin_top_math, .Some(cb_w), st.font_size, extras) ?? st.margin.top
+    let mb = eval_opt_math(extra.raw_margin_bottom_math, .Some(cb_w), st.font_size, extras) ?? st.margin.bottom
 
     let eff_left: Option<f32> = match st.left {
         .Some(v) => .Some(v)
@@ -5387,47 +6355,63 @@ priv fn solve_out_of_flow(
         .None
     }
     let eff_h_pct: Option<f32> = if st.height_mode == .Percent { st.height_percent } else { hints.height_pct }
-    let eff_width_opt: Option<f32> = match st.width {
-        .Some(w) => .Some(w)
-        .None => match eff_w_pct {
-            .Some(p) => .Some(cb_w * p / 100.0)
-            .None => .None
+    let eff_width_opt: Option<f32> = match eval_opt_math(extra.raw_width_math, .Some(cb_w), st.font_size, extras) {
+        .Some(w) => .Some(f32_max(w, 0.0))
+        .None => match st.width {
+            .Some(w) => .Some(w)
+            .None => match eff_w_pct {
+                .Some(p) => .Some(cb_w * p / 100.0)
+                .None => .None
+            }
         }
     }
-    let eff_height_opt: Option<f32> = match st.height {
-        .Some(h) => .Some(h)
-        .None => match eff_h_pct {
-            .Some(p) => .Some(cb_h * p / 100.0)
-            .None => .None
+    let eff_height_opt: Option<f32> = match eval_opt_math(extra.raw_height_math, .Some(cb_h), st.font_size, extras) {
+        .Some(h) => .Some(f32_max(h, 0.0))
+        .None => match st.height {
+            .Some(h) => .Some(h)
+            .None => match eff_h_pct {
+                .Some(p) => .Some(cb_h * p / 100.0)
+                .None => .None
+            }
         }
     }
+    let eff_max_w_math = eval_opt_math(extra.raw_max_width_math, .Some(cb_w), st.font_size, extras)
+    let eff_min_w_math = eval_opt_math(extra.raw_min_width_math, .Some(cb_w), st.font_size, extras)
 
     let forced_w: Option<f32> = .None
     let slot_avail_w: f32 = if eff_width_opt is .Some(w) {
         if w > 0.0 {
             let bw = resolve_box_width(tag, st, w)
-            if st.max_width is .Some(mw) {
+            if eff_max_w_math is .Some(mw) {
+                if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
+            } else if st.max_width is .Some(mw) {
                 if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
             } else if eff_max_w_pct is .Some(mwp) {
                 if mwp > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, f32_max(cb_w * mwp / 100.0, 0.0))) }
             }
-            if st.min_width is .Some(mnw) {
+            if eff_min_w_math is .Some(mnw) {
+                if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
+            } else if st.min_width is .Some(mnw) {
                 if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
             }
             forced_w = .Some(bw)
             bw + ml + mr
         } else {
-            measure_natural_width(blocks, dp.bid, f32_max(cb_w, 40.0), metrics)
+            measure_natural_width(blocks, extras, dp.bid, f32_max(cb_w, 40.0), metrics, mut cache)
         }
     } else if eff_left is .Some(l) {
         if eff_right is .Some(r) {
             let bw = f32_max(cb_w - l - r - ml - mr, 1.0)
-            if st.max_width is .Some(mw) {
+            if eff_max_w_math is .Some(mw) {
+                if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
+            } else if st.max_width is .Some(mw) {
                 if mw > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, mw)) }
             } else if eff_max_w_pct is .Some(mwp) {
                 if mwp > 0.0 { bw = f32_min(bw, resolve_box_width(tag, st, f32_max(cb_w * mwp / 100.0, 0.0))) }
             }
-            if st.min_width is .Some(mnw) {
+            if eff_min_w_math is .Some(mnw) {
+                if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
+            } else if st.min_width is .Some(mnw) {
                 if mnw > 0.0 { bw = f32_max(bw, resolve_box_width(tag, st, mnw)) }
             }
             forced_w = .Some(bw)
@@ -5435,18 +6419,18 @@ priv fn solve_out_of_flow(
         } else {
             let rem = cb_w - f32_max(l, 0.0)
             let cap = if rem >= 40.0 { rem } else { f32_max(cb_w, 40.0) }
-            measure_natural_width(blocks, dp.bid, cap, metrics)
+            measure_natural_width(blocks, extras, dp.bid, cap, metrics, mut cache)
         }
     } else if flex_h_align_center {
         let static_center_x = dp.flex_x + dp.flex_w * 0.5
         let dist_left = f32_max(static_center_x - cb_x, 0.0)
         let dist_right = f32_max((cb_x + cb_w) - static_center_x, 0.0)
         let center_avail = f32_max(2.0 * f32_min(dist_left, dist_right), 1.0)
-        let iw = measure_intrinsic_widths(blocks, dom, extras, dp.bid, metrics)
+        let iw = measure_intrinsic_widths(blocks, dom, extras, dp.bid, metrics, mut cache)
         let stf = if iw.max_w > 0.0 {
             f32_min(iw.max_w, f32_max(iw.min_w, center_avail))
         } else {
-            measure_natural_width(blocks, dp.bid, center_avail, metrics)
+            measure_natural_width(blocks, extras, dp.bid, center_avail, metrics, mut cache)
         }
         let bw = f32_max(stf - ml - mr, 1.0)
         forced_w = .Some(bw)
@@ -5455,7 +6439,7 @@ priv fn solve_out_of_flow(
         let inset_r = f32_max(eff_right ?? 0.0, 0.0)
         let rem = cb_w - inset_r
         let cap = if rem >= 40.0 { rem } else { f32_max(cb_w, 40.0) }
-        measure_natural_width(blocks, dp.bid, cap, metrics)
+        measure_natural_width(blocks, extras, dp.bid, cap, metrics, mut cache)
     }
 
     let forced_h: Option<f32> = if eff_height_opt is .Some(h) {
@@ -5496,6 +6480,7 @@ priv fn solve_out_of_flow(
         cb_w,
         .Some(cb_h),
         metrics,
+        mut cache,
         mut dummy_abs,
         mut fixed_queue,
     )
@@ -5588,13 +6573,19 @@ priv fn offset_block_subtree(mut blocks: Vec<BlockNode>, bid: BlockId, dx: f32, 
 
 priv fn measure_natural_width(
     blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
     bid: BlockId,
     max_w: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
 ) -> f32 {
+    if cache_get_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent) is .Some(hit) {
+        return hit.0
+    }
     let idx = bid.index()
     let st = blocks[idx].style.clone()
     let tag = blocks[idx].tag.clone()
+    let extra = get_layout_extra(extras, blocks[idx].dom_id)
     let hm = f32_max(st.margin.left, 0.0) + f32_max(st.margin.right, 0.0)
     let h_extras = style_h_extras(st)
 
@@ -5606,18 +6597,24 @@ priv fn measure_natural_width(
                     eff = f32_min(eff, resolve_box_width(tag, st, mw))
                 }
             }
-            return f32_min(eff + hm, max_w)
+            let out = f32_min(eff + hm, max_w)
+            cache_store_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent, out, 0.0)
+            return out
         }
     }
     if blocks[idx].image is .Some(img) {
         if img.width > 0.0 {
             let eff = img.width + h_extras
-            return f32_min(eff + hm, max_w)
+            let out = f32_min(eff + hm, max_w)
+            cache_store_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent, out, 0.0)
+            return out
         }
     }
     if blocks[idx].svg_markup.is_some() || blocks[idx].is_canvas {
         let w = (st.width ?? 300.0) + h_extras
-        return f32_min(w + hm, max_w)
+        let out = f32_min(w + hm, max_w)
+        cache_store_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent, out, 0.0)
+        return out
     }
     if blocks[idx].form_control is .Some(fc) {
         let content_w: f32 = if fc.tag == "input" && (fc.input_type == "checkbox" || fc.input_type == "radio") {
@@ -5636,85 +6633,97 @@ priv fn measure_natural_width(
         } else {
             240.0
         }
-        return f32_min(content_w + h_extras + hm, max_w)
+        let out = f32_min(content_w + h_extras + hm, max_w)
+        cache_store_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent, out, 0.0)
+        return out
     }
 
-    let content_w: f32 = match blocks[idx].kind {
-        .Paragraph { text, runs, list_marker, .. } => {
-            let base_style = TextMeasureStyle {
-                font_size: st.font_size
-                bold: st.font_weight == .Bold || is_bold_tag(tag)
-                monospace: st.monospace
+    let content_w: f32 = if extra.contain.size || extra.contain.inline_size {
+        0.0
+    } else {
+        match blocks[idx].kind {
+            .Paragraph { text, runs, list_marker, .. } => {
+                let base_style = TextMeasureStyle {
+                    font_size: st.font_size
+                    bold: st.font_weight == .Bold || is_bold_tag(tag)
+                    monospace: st.monospace
+                }
+                let marker_w: f32 = match list_marker {
+                    .Some(m) => if m.is_empty() { 0.0 } else { measure_text_width("$m ", base_style, metrics) }
+                    .None => 0.0
+                }
+                let best: f32 = 0.0
+                let n = text.len()
+                let pos: u64 = 0
+                let first_line = true
+                while pos <= n {
+                    let end = pos
+                    while end < n && text.byte(end) != '\n' { end += 1 }
+                    let lw = (if first_line { marker_w } else { 0.0 })
+                        + measure_runs_range_width(text, runs, pos, end, base_style, metrics)
+                    best = f32_max(best, lw)
+                    first_line = false
+                    if end >= n { break }
+                    pos = end + 1
+                }
+                if best > 0.0 { best + 0.5 } else { 0.0 }
             }
-            let marker_w: f32 = match list_marker {
-                .Some(m) => if m.is_empty() { 0.0 } else { measure_text_width("$m ", base_style, metrics) }
-                .None => 0.0
+            .CodeBlock { text } => {
+                let code_style = TextMeasureStyle {
+                    font_size: st.font_size
+                    bold: st.font_weight == .Bold
+                    monospace: true
+                }
+                let best: f32 = 0.0
+                let ls = text.lines()
+                for line in ls {
+                    let lw = measure_text_width(line, code_style, metrics)
+                    best = f32_max(best, lw)
+                }
+                if best > 0.0 { best + 0.5 } else { 0.0 }
             }
-            let best: f32 = 0.0
-            let n = text.len()
-            let pos: u64 = 0
-            let first_line = true
-            while pos <= n {
-                let end = pos
-                while end < n && text.byte(end) != '\n' { end += 1 }
-                let lw = (if first_line { marker_w } else { 0.0 })
-                    + measure_runs_range_width(text, runs, pos, end, base_style, metrics)
-                best = f32_max(best, lw)
-                first_line = false
-                if end >= n { break }
-                pos = end + 1
+            .Rule => max_w
+            .Container { children } => {
+                let best: f32 = 0.0
+                let inner_cap = f32_max(max_w - hm - h_extras, 1.0)
+                for c in children {
+                    let cpos = blocks[c.index()].style.position
+                    if cpos == .Absolute || cpos == .Fixed { continue }
+                    best = f32_max(best, measure_natural_width(blocks, extras, c, inner_cap, metrics, mut cache))
+                }
+                best
             }
-            if best > 0.0 { best + 0.5 } else { 0.0 }
-        }
-        .CodeBlock { text } => {
-            let code_style = TextMeasureStyle {
-                font_size: st.font_size
-                bold: st.font_weight == .Bold
-                monospace: true
+            .FlexRow { children } => {
+                let sum: f32 = 0.0
+                let g = f32_max(st.gap, 0.0)
+                let inner_cap = f32_max(max_w - hm - h_extras, 1.0)
+                let added: u64 = 0
+                for c in children {
+                    let cpos = blocks[c.index()].style.position
+                    if cpos == .Absolute || cpos == .Fixed { continue }
+                    if added > 0 { sum += g }
+                    sum += measure_natural_width(blocks, extras, c, inner_cap, metrics, mut cache)
+                    added += 1
+                }
+                sum
             }
-            let best: f32 = 0.0
-            let ls = text.lines()
-            for line in ls {
-                let lw = measure_text_width(line, code_style, metrics)
-                best = f32_max(best, lw)
-            }
-            if best > 0.0 { best + 0.5 } else { 0.0 }
-        }
-        .Rule => max_w
-        .Container { children } => {
-            let best: f32 = 0.0
-            let inner_cap = f32_max(max_w - hm - h_extras, 1.0)
-            for c in children {
-                let cpos = blocks[c.index()].style.position
-                if cpos == .Absolute || cpos == .Fixed { continue }
-                best = f32_max(best, measure_natural_width(blocks, c, inner_cap, metrics))
-            }
-            best
-        }
-        .FlexRow { children } => {
-            let sum: f32 = 0.0
-            let g = f32_max(st.gap, 0.0)
-            let inner_cap = f32_max(max_w - hm - h_extras, 1.0)
-            let added: u64 = 0
-            for c in children {
-                let cpos = blocks[c.index()].style.position
-                if cpos == .Absolute || cpos == .Fixed { continue }
-                if added > 0 { sum += g }
-                sum += measure_natural_width(blocks, c, inner_cap, metrics)
-                added += 1
-            }
-            sum
         }
     }
 
-    let box_w = f32_max(content_w + h_extras, 1.0)
+    let box_w = if extra.contain.size || extra.contain.inline_size {
+        h_extras
+    } else {
+        f32_max(content_w + h_extras, 1.0)
+    }
     if st.min_width is .Some(mnw) {
         if mnw > 0.0 { box_w = f32_max(box_w, resolve_box_width(tag, st, mnw)) }
     }
     if st.max_width is .Some(mw) {
         if mw > 0.0 { box_w = f32_min(box_w, resolve_box_width(tag, st, mw)) }
     }
-    f32_min(box_w + hm, max_w)
+    let out = f32_min(box_w + hm, max_w)
+    cache_store_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent, out, 0.0)
+    out
 }
 
 @derive(Copy)
@@ -5749,6 +6758,170 @@ priv struct FlexLineSpan {
     abs_end: u64
 }
 
+priv fn flip_align_items(a: css.AlignItems) -> css.AlignItems {
+    match a {
+        .Start => .End
+        .End => .Start
+        .Center => .Center
+        .Stretch => .Stretch
+    }
+}
+
+priv fn flip_justify_content(j: css.JustifyContent) -> css.JustifyContent {
+    match j {
+        .Start => .End
+        .End => .Start
+        .Center => .Center
+        .SpaceBetween => .SpaceBetween
+        .SpaceAround => .SpaceAround
+        .SpaceEvenly => .SpaceEvenly
+    }
+}
+
+priv fn reverse_flex_ranges(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(ranges.len())
+    loop (i: u64 = ranges.len()) {
+        if i == 0 { break }
+        let idx = i - 1
+        out.push(ranges[idx])
+        continue(idx)
+    }
+    out
+}
+
+priv fn greedy_flex_breaks_with_cap(sizes: Vec<f32>, gap: f32, cap: f32) -> Vec<(u64, u64)> {
+    let n = sizes.len()
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < n {
+        let end = start + 1
+        let used = sizes[start]
+        while end < n {
+            let next_used = used + gap + sizes[end]
+            if next_used > cap + 0.001 {
+                break
+            }
+            used = next_used
+            end += 1
+        }
+        out.push((start, end))
+        start = end
+    }
+    out
+}
+
+/// Partition `sizes` (preserving item order) into flex lines according to `mode`:
+/// - `NoWrap`: single line `(0, n)`
+/// - `Wrap` / `WrapReverse`: greedy line breaks (reversed cross-axis order for `WrapReverse`)
+/// - `Balance` / `BalanceReverse`: CSS Flexbox L2 balanced wrapping into the minimal greedy line
+///   count `L`, minimizing sum of squared deviations from the ideal line main size while keeping
+///   every multi-item line `<= avail` (exact DP for `n <= 256`, binary search fallback otherwise).
+priv fn compute_flex_line_breaks(
+    sizes: Vec<f32>,
+    gap: f32,
+    avail: f32,
+    mode: FlexWrapMode,
+) -> Vec<(u64, u64)> {
+    let n = sizes.len()
+    if n == 0 { return [] }
+    if mode == .NoWrap {
+        return [(0, n)]
+    }
+    let greedy = greedy_flex_breaks_with_cap(sizes, gap, avail)
+    let is_rev = mode == .WrapReverse || mode == .BalanceReverse
+    let is_bal = mode == .Balance || mode == .BalanceReverse
+    let line_count = greedy.len()
+    if !is_bal || line_count <= 1 || n <= line_count {
+        return if is_rev { reverse_flex_ranges(greedy) } else { greedy }
+    }
+
+    let prefix: Vec<f64> = Vec.with_capacity(n + 1)
+    prefix.push(0.0)
+    let max_item: f32 = 0.0
+    for i in 0..n {
+        prefix.push(prefix[i] + sizes[i].to_f64())
+        if sizes[i] > max_item { max_item = sizes[i] }
+    }
+
+    let balanced: Vec<(u64, u64)> = if n <= 256 {
+        let gap64 = gap.to_f64()
+        let avail64 = avail.to_f64() + 0.001
+        let total_main = prefix[n] + gap64 * (n - line_count).to_f64()
+        let ideal = total_main / line_count.to_f64()
+        let inf = 1000000000000000000.0
+        let stride = n + 1
+        let total_cells = (line_count + 1) * stride
+        let dp: Vec<f64> = Vec.with_capacity(total_cells)
+        let prev_cut: Vec<u64> = Vec.with_capacity(total_cells)
+        for _ in 0..total_cells {
+            dp.push(inf)
+            prev_cut.push(0)
+        }
+        dp[0] = 0.0
+
+        for k in 1..=line_count {
+            let row_off = k * stride
+            let prev_off = (k - 1) * stride
+            for end in k..=n {
+                let best_cost = inf
+                let best_s: u64 = 0
+                let min_s = k - 1
+                // Iterate s downward so ties prefer fuller earlier lines (e.g. [3, 2, 2] over [2, 2, 3]).
+                loop (s_cur: u64 = end) {
+                    if s_cur <= min_s { break }
+                    let s = s_cur - 1
+                    let prev_c = dp[prev_off + s]
+                    if prev_c < inf * 0.5 {
+                        let cnt = end - s
+                        let lw = (prefix[end] - prefix[s]) + gap64 * (cnt - 1).to_f64()
+                        if cnt == 1 || lw <= avail64 {
+                            let diff = lw - ideal
+                            let cost = prev_c + diff * diff
+                            if cost < best_cost {
+                                best_cost = cost
+                                best_s = s
+                            }
+                        }
+                    }
+                    continue(s)
+                }
+                dp[row_off + end] = best_cost
+                prev_cut[row_off + end] = best_s
+            }
+        }
+
+        if dp[line_count * stride + n] >= inf * 0.5 {
+            greedy
+        } else {
+            let rev_lines: Vec<(u64, u64)> = Vec.with_capacity(line_count)
+            let cur_end = n
+            loop (k: u64 = line_count) {
+                if k == 0 { break }
+                let s = prev_cut[k * stride + cur_end]
+                rev_lines.push((s, cur_end))
+                cur_end = s
+                continue(k - 1)
+            }
+            reverse_flex_ranges(rev_lines)
+        }
+    } else {
+        let lo = max_item
+        let hi = f32_max(avail, max_item)
+        for _ in 0..32 {
+            let mid = (lo + hi) * 0.5
+            let trial = greedy_flex_breaks_with_cap(sizes, gap, mid)
+            if trial.len() <= line_count {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        greedy_flex_breaks_with_cap(sizes, gap, hi)
+    }
+
+    if is_rev { reverse_flex_ranges(balanced) } else { balanced }
+}
+
 priv fn solve_flex_row(
     mut blocks: Vec<BlockNode>,
     dom: html.Arena,
@@ -5756,17 +6929,20 @@ priv fn solve_flex_row(
     container_tag: str,
     container_has_explicit_w: bool,
     flex_wrap: bool,
+    flex_wrap_mode: Option<FlexWrapMode>,
     flex_reverse: bool,
     align_content: Option<css.JustifyContent>,
     kids: Vec<BlockId>,
     start_x: f32,
     start_y: f32,
     inner_w: f32,
-    raw_gap: f32,
+    raw_col_gap: f32,
+    raw_row_gap: f32,
     justify_content: css.JustifyContent,
     align_items: css.AlignItems,
     min_inner_h: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
@@ -5781,9 +6957,9 @@ priv fn solve_flex_row(
     if !has_oof && !flex_reverse {
         return solve_flex_row_ordered(
             mut blocks, dom, extras, is_inline_row, container_has_explicit_w,
-            flex_wrap, false, align_content, kids, start_x, start_y, inner_w,
-            raw_gap, justify_content, align_items, min_inner_h, metrics,
-            abs_queue.len(), abs_queue.len(), mut abs_queue, mut fixed_queue,
+            flex_wrap, flex_wrap_mode, false, align_content, kids, start_x, start_y, inner_w,
+            raw_col_gap, raw_row_gap, justify_content, align_items, min_inner_h, metrics,
+            mut cache, abs_queue.len(), abs_queue.len(), mut abs_queue, mut fixed_queue,
         )
     }
     let inflow: Vec<BlockId> = Vec.with_capacity(kids.len())
@@ -5827,9 +7003,9 @@ priv fn solve_flex_row(
     }
     solve_flex_row_ordered(
         mut blocks, dom, extras, is_inline_row, container_has_explicit_w,
-        flex_wrap, flex_reverse, align_content, ordered_inflow, start_x, start_y, inner_w,
-        raw_gap, justify_content, align_items, min_inner_h, metrics,
-        abs_start_idx, abs_direct_end, mut abs_queue, mut fixed_queue,
+        flex_wrap, flex_wrap_mode, flex_reverse, align_content, ordered_inflow, start_x, start_y, inner_w,
+        raw_col_gap, raw_row_gap, justify_content, align_items, min_inner_h, metrics,
+        mut cache, abs_start_idx, abs_direct_end, mut abs_queue, mut fixed_queue,
     )
 }
 
@@ -5840,24 +7016,28 @@ priv fn solve_flex_row_ordered(
     is_inline_row: bool,
     container_has_explicit_w: bool,
     flex_wrap: bool,
+    flex_wrap_mode: Option<FlexWrapMode>,
     flex_reverse: bool,
     align_content: Option<css.JustifyContent>,
     ordered_inflow: Vec<BlockId>,
     start_x: f32,
     start_y: f32,
     inner_w: f32,
-    raw_gap: f32,
+    raw_col_gap: f32,
+    raw_row_gap: f32,
     justify_content: css.JustifyContent,
     align_items: css.AlignItems,
     min_inner_h: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     abs_start_idx: u64,
     abs_direct_end: u64,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
 
-    let gap = f32_max(raw_gap, 0.0)
+    let gap = f32_max(raw_col_gap, 0.0)
+    let row_gap = f32_max(raw_row_gap, 0.0)
     let specs: Vec<FlexItemSpec> = Vec.with_capacity(ordered_inflow.len())
     let any_explicit_shrink = false
     let any_flex_grow = if is_inline_row {
@@ -5878,7 +7058,11 @@ priv fn solve_flex_row_ordered(
         let ctag = blocks[cidx].tag.clone()
         let cextra = get_layout_extra(extras, blocks[cidx].dom_id)
         let chints = get_inline_hints(extras, blocks[cidx].dom_id)
-        let hm = cst.margin.left + cst.margin.right
+        let c_ml = eval_opt_math(cextra.raw_margin_left_math, .Some(inner_w), cst.font_size, extras)
+            ?? (chints.calc_margin_left ?? cst.margin.left)
+        let c_mr = eval_opt_math(cextra.raw_margin_right_math, .Some(inner_w), cst.font_size, extras)
+            ?? (chints.calc_margin_right ?? cst.margin.right)
+        let hm = c_ml + c_mr
         let flex_grow = if is_inline_row { 0.0 } else { f32_max(cst.flex_grow, 0.0) }
         let flex_shrink = if is_inline_row {
             0.0
@@ -5889,23 +7073,39 @@ priv fn solve_flex_row_ordered(
             }
             fs
         }
-        let min_box_w: f32 = match cst.min_width {
+        let min_box_w: f32 = match eval_opt_math(cextra.raw_min_width_math, .Some(inner_w), cst.font_size, extras) {
             .Some(mnw) if mnw > 0.0 => resolve_box_width(ctag, cst, mnw)
-            _ => 0.0
+            _ => match cst.min_width {
+                .Some(mnw) if mnw > 0.0 => resolve_box_width(ctag, cst, mnw)
+                _ => 0.0
+            }
         }
-        let max_box_w: Option<f32> = match cst.max_width {
+        let max_box_w: Option<f32> = match eval_opt_math(cextra.raw_max_width_math, .Some(inner_w), cst.font_size, extras) {
             .Some(mw) if mw > 0.0 => .Some(resolve_box_width(ctag, cst, mw))
-            _ => .None
+            _ => match cst.max_width {
+                .Some(mw) if mw > 0.0 => .Some(resolve_box_width(ctag, cst, mw))
+                _ => .None
+            }
         }
 
         let base_box_w: f32 = 0.0
         let has_explicit_w = false
         let wrap_min_w: f32 = 0.0
-        let eff_basis = if cst.flex_basis.is_some() { cst.flex_basis } else { chints.flex_basis_px }
+        let eff_basis: Option<f32> = match eval_opt_math(cextra.raw_flex_basis_math, .Some(inner_w), cst.font_size, extras) {
+            .Some(fb) => .Some(f32_max(fb, 0.0))
+            .None => if cst.flex_basis.is_some() { cst.flex_basis } else { chints.flex_basis_px }
+        }
+        let eff_w_math = eval_opt_math(cextra.raw_width_math, .Some(inner_w), cst.font_size, extras)
         let eff_w_pct: Option<f32> = if cst.width_mode == .Percent { cst.width_percent } else { chints.width_pct }
 
         if eff_basis is .Some(fb) {
             base_box_w = resolve_box_width(ctag, cst, fb)
+            if max_box_w is .Some(mc) { base_box_w = f32_min(base_box_w, mc) }
+            if min_box_w > 0.0 { base_box_w = f32_max(base_box_w, min_box_w) }
+            has_explicit_w = true
+            wrap_min_w = f32_max(base_box_w + hm, 0.0)
+        } else if eff_w_math is .Some(wm) {
+            base_box_w = resolve_box_width(ctag, cst, f32_max(wm, 0.0))
             if max_box_w is .Some(mc) { base_box_w = f32_min(base_box_w, mc) }
             if min_box_w > 0.0 { base_box_w = f32_max(base_box_w, min_box_w) }
             has_explicit_w = true
@@ -5938,7 +7138,7 @@ priv fn solve_flex_row_ordered(
             base_box_w = if is_empty_c {
                 style_h_extras(cst)
             } else {
-                f32_max(measure_natural_width(blocks, child, inner_w, metrics) - hm, 0.0)
+                f32_max(measure_natural_width(blocks, extras, child, inner_w, metrics, mut cache) - hm, 0.0)
             }
             has_explicit_w = true
             wrap_min_w = f32_max(base_box_w + hm, 0.0)
@@ -5950,13 +7150,13 @@ priv fn solve_flex_row_ordered(
             base_box_w = if is_empty_c {
                 style_h_extras(cst)
             } else {
-                let iw = measure_intrinsic_widths(blocks, dom, extras, child, metrics)
+                let iw = measure_intrinsic_widths(blocks, dom, extras, child, metrics, mut cache)
                 f32_max(iw.max_w - hm, style_h_extras(cst))
             }
             has_explicit_w = false
             wrap_min_w = f32_max(base_box_w + hm, 0.0)
         } else if justify_content != .Start {
-            let nat_w = measure_natural_width(blocks, child, inner_w, metrics)
+            let nat_w = measure_natural_width(blocks, extras, child, inner_w, metrics, mut cache)
             base_box_w = f32_max(nat_w - hm, 0.0)
             has_explicit_w = true
             wrap_min_w = f32_max(nat_w, 0.0)
@@ -5973,7 +7173,7 @@ priv fn solve_flex_row_ordered(
             base_box_w = if is_empty_c {
                 style_h_extras(cst)
             } else if container_has_explicit_w || any_flex_grow {
-                f32_max(measure_natural_width(blocks, child, inner_w, metrics) - hm, 0.0)
+                f32_max(measure_natural_width(blocks, extras, child, inner_w, metrics, mut cache) - hm, 0.0)
             } else {
                 0.0
             }
@@ -6005,27 +7205,27 @@ priv fn solve_flex_row_ordered(
     }
 
     let allow_wrap = is_inline_row || flex_wrap || (!container_has_explicit_w && !any_explicit_shrink)
-    let cy = start_y
-    let row_start: u64 = 0
-    let n = specs.len()
-    let lines_info: Vec<FlexLineSpan> = []
-
-    while row_start < n {
-        let row_end = if !allow_wrap {
-            n
-        } else {
-            let re = row_start + 1
-            let used = specs[row_start].wrap_min_w
-            while re < n {
-                let next_needed = used + gap + specs[re].wrap_min_w
-                if next_needed > inner_w + 0.001 {
-                    break
-                }
-                used = next_needed
-                re += 1
-            }
-            re
+    let eff_wrap_mode: FlexWrapMode = if is_inline_row {
+        .Wrap
+    } else {
+        match flex_wrap_mode {
+            .Some(m) => m
+            .None => if allow_wrap { .Wrap } else { .NoWrap }
         }
+    }
+    let is_wrap_rev = eff_wrap_mode == .WrapReverse || eff_wrap_mode == .BalanceReverse
+    let n = specs.len()
+    let wrap_sizes: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { wrap_sizes.push(specs[i].wrap_min_w) }
+    let line_breaks = compute_flex_line_breaks(wrap_sizes, gap, inner_w, eff_wrap_mode)
+
+    let cy = start_y
+    let lines_info: Vec<FlexLineSpan> = []
+    let num_lines = line_breaks.len()
+
+    for line_idx in 0..num_lines {
+        let row_start = line_breaks[line_idx].0
+        let row_end = line_breaks[line_idx].1
 
         let row_count = row_end - row_start
         let total_gap = gap * (row_count - 1).to_f32()
@@ -6240,8 +7440,11 @@ priv fn solve_flex_row_ordered(
             let si = row_start + j
             let cid = specs[si].bid
             let cidx = cid.index()
-            let child_mt = blocks[cidx].style.margin.top
-            let child_mb = blocks[cidx].style.margin.bottom
+            let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+            let child_mt = eval_opt_math(cex.raw_margin_top_math, .Some(inner_w), blocks[cidx].style.font_size, extras)
+                ?? blocks[cidx].style.margin.top
+            let child_mb = eval_opt_math(cex.raw_margin_bottom_math, .Some(inner_w), blocks[cidx].style.font_size, extras)
+                ?? blocks[cidx].style.margin.bottom
             if specs[si].auto_ml { cx += auto_m_share }
             let bw = specs[si].box_w
             let slot_w = bw + specs[si].hm
@@ -6260,6 +7463,7 @@ priv fn solve_flex_row_ordered(
                 inner_w,
                 if min_inner_h > 0.0 { .Some(min_inner_h) } else { .None },
                 metrics,
+                mut cache,
                 mut abs_queue,
                 mut fixed_queue,
             )
@@ -6272,7 +7476,7 @@ priv fn solve_flex_row_ordered(
         }
         let line_abs_end = abs_queue.len()
 
-        let single_line = row_start == 0 && row_end == n
+        let single_line = num_lines == 1
         let align_h = if single_line && !is_inline_row {
             f32_max(row_max_h, min_inner_h)
         } else {
@@ -6303,7 +7507,8 @@ priv fn solve_flex_row_ordered(
                     }
                 }
             } else if !specs[si].auto_mb {
-                let eff_align = specs[si].align_self ?? align_items
+                let raw_align = specs[si].align_self ?? align_items
+                let eff_align = if is_wrap_rev { flip_align_items(raw_align) } else { raw_align }
                 match eff_align {
                     .Center => {
                         if delta_h > 0.001 {
@@ -6358,15 +7563,18 @@ priv fn solve_flex_row_ordered(
         }
 
         cy += row_max_h
-        if row_end < n {
-            cy += gap
+        if line_idx + 1 < num_lines {
+            cy += row_gap
         }
-        row_start = row_end
     }
 
     let used_h = f32_max(cy - start_y, 0.0)
     if !is_inline_row && lines_info.len() > 1 && min_inner_h > used_h + 0.001 {
-        if align_content is .Some(ac) {
+        let eff_ac_opt: Option<css.JustifyContent> = match align_content {
+            .Some(ac) => .Some(if is_wrap_rev { flip_justify_content(ac) } else { ac })
+            .None => if is_wrap_rev { .Some(.End) } else { .None }
+        }
+        if eff_ac_opt is .Some(ac) {
             let rem_y = min_inner_h - used_h
             let lc = lines_info.len()
             for li in 0..lc {
@@ -6410,17 +7618,20 @@ priv fn solve_flex_column(
     dom: html.Arena,
     extras: LayoutExtras,
     flex_wrap: bool,
+    flex_wrap_mode: Option<FlexWrapMode>,
     flex_reverse: bool,
     container_has_explicit_h: bool,
     kids: Vec<BlockId>,
     start_x: f32,
     start_y: f32,
     inner_w: f32,
-    raw_gap: f32,
+    raw_row_gap: f32,
+    raw_col_gap: f32,
     justify_content: css.JustifyContent,
     align_items: css.AlignItems,
     min_inner_h: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
@@ -6465,7 +7676,8 @@ priv fn solve_flex_column(
         move inflow
     }
 
-    let gap = f32_max(raw_gap, 0.0)
+    let gap = f32_max(raw_row_gap, 0.0)
+    let col_gap = f32_max(raw_col_gap, 0.0)
     let n = ordered.len()
 
     // Pre-pass: measure base vertical main sizes for flex-grow / flex-shrink / column wrapping.
@@ -6474,21 +7686,32 @@ priv fn solve_flex_column(
     let v_margins: Vec<f32> = Vec.with_capacity(n)
     let grows: Vec<f32> = Vec.with_capacity(n)
     let shrinks: Vec<f32> = Vec.with_capacity(n)
+    let h_basis_opt: Option<f32> = if min_inner_h > 0.0 { .Some(min_inner_h) } else { .None }
     for i in 0..n {
         let cid = ordered[i]
         let cidx = cid.index()
         let cst = blocks[cidx].style.clone()
         let ctag = blocks[cidx].tag.clone()
+        let cextra = get_layout_extra(extras, blocks[cidx].dom_id)
         let chints = get_inline_hints(extras, blocks[cidx].dom_id)
-        let vm = cst.margin.top + cst.margin.bottom
+        let c_mt = eval_opt_math(cextra.raw_margin_top_math, .Some(inner_w), cst.font_size, extras) ?? cst.margin.top
+        let c_mb = eval_opt_math(cextra.raw_margin_bottom_math, .Some(inner_w), cst.font_size, extras) ?? cst.margin.bottom
+        let vm = c_mt + c_mb
         v_margins.push(vm)
         grows.push(f32_max(cst.flex_grow, 0.0))
         shrinks.push(chints.flex_shrink ?? cst.flex_shrink)
-        let eff_basis = if cst.flex_basis.is_some() { cst.flex_basis } else { chints.flex_basis_px }
+        let eff_basis: Option<f32> = match eval_opt_math(cextra.raw_flex_basis_math, h_basis_opt, cst.font_size, extras) {
+            .Some(fb) => .Some(f32_max(fb, 0.0))
+            .None => if cst.flex_basis.is_some() { cst.flex_basis } else { chints.flex_basis_px }
+        }
+        let eff_h_math = eval_opt_math(cextra.raw_height_math, h_basis_opt, cst.font_size, extras)
         let eff_h_pct: Option<f32> = if cst.height_mode == .Percent { cst.height_percent } else { chints.height_pct }
         let bh: f32 = if eff_basis is .Some(fb) {
             has_basis_hs.push(true)
             resolve_box_height(ctag, cst, fb)
+        } else if eff_h_math is .Some(hm_val) {
+            has_basis_hs.push(false)
+            resolve_box_height(ctag, cst, f32_max(hm_val, 0.0))
         } else if cst.height is .Some(h) {
             has_basis_hs.push(false)
             resolve_box_height(ctag, cst, f32_max(h, 0.0))
@@ -6505,25 +7728,23 @@ priv fn solve_flex_column(
         base_heights.push(bh)
     }
 
+    let eff_col_wrap: FlexWrapMode = if min_inner_h <= 0.0 {
+        .NoWrap
+    } else {
+        match flex_wrap_mode {
+            .Some(m) => m
+            .None => if flex_wrap { .Wrap } else { .NoWrap }
+        }
+    }
+    let col_sizes: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { col_sizes.push(base_heights[i] + v_margins[i]) }
+    let col_breaks = compute_flex_line_breaks(col_sizes, gap, min_inner_h, eff_col_wrap)
+
     let col_x = start_x
     let max_used_h: f32 = 0.0
-    let col_start: u64 = 0
-    while col_start < n {
-        let col_end = if flex_wrap && min_inner_h > 0.0 {
-            let ce = col_start + 1
-            let used_col = base_heights[col_start] + v_margins[col_start]
-            while ce < n {
-                let next_h = base_heights[ce] + v_margins[ce]
-                if used_col + gap + next_h > min_inner_h + 0.001 {
-                    break
-                }
-                used_col += gap + next_h
-                ce += 1
-            }
-            ce
-        } else {
-            n
-        }
+    for col_idx in 0..col_breaks.len() {
+        let col_start = col_breaks[col_idx].0
+        let col_end = col_breaks[col_idx].1
 
         let col_count = col_end - col_start
         let total_gap = gap * (col_count - 1).to_f32()
@@ -6587,7 +7808,7 @@ priv fn solve_flex_column(
             let slot_w = if eff_align == .Stretch || cst.width.is_some() {
                 inner_w
             } else {
-                measure_natural_width(blocks, cid, inner_w, metrics)
+                measure_natural_width(blocks, extras, cid, inner_w, metrics, mut cache)
             }
             let child_y = cy + child_mt
             let a_start = abs_queue.len()
@@ -6604,6 +7825,7 @@ priv fn solve_flex_column(
                 inner_w,
                 if min_inner_h > 0.0 { .Some(min_inner_h) } else { .None },
                 metrics,
+                mut cache,
                 mut abs_queue,
                 mut fixed_queue,
             )
@@ -6616,7 +7838,7 @@ priv fn solve_flex_column(
                 + f32_max(cst.margin.right, 0.0)
             col_max_w = f32_max(col_max_w, child_outer_w)
 
-            if !(flex_wrap && col_end < n) && (eff_align == .Center || eff_align == .End || auto_ml || auto_mr) {
+            if col_breaks.len() == 1 && (eff_align == .Center || eff_align == .End || auto_ml || auto_mr) {
                 let rem_x = f32_max(inner_w - child_outer_w, 0.0)
                 let dx: f32 = if auto_ml && auto_mr {
                     rem_x * 0.5
@@ -6716,8 +7938,7 @@ priv fn solve_flex_column(
             }
         }
 
-        col_x += col_max_w + gap
-        col_start = col_end
+        col_x += col_max_w + col_gap
     }
 
     let final_flex_h = f32_max(max_used_h, min_inner_h)
@@ -6790,6 +8011,7 @@ priv fn solve_table_children(
     inner_w: f32,
     min_inner_h: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
@@ -6823,6 +8045,7 @@ priv fn solve_table_children(
             true,
             false,
             metrics,
+            mut cache,
             mut abs_queue,
             mut fixed_queue,
         )
@@ -6855,7 +8078,7 @@ priv fn solve_table_children(
                     let chints = get_inline_hints(extras, blocks[cell_idx].dom_id)
                     let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
                     let cell_iw = if non_empty {
-                        measure_intrinsic_widths(blocks, dom, extras, cell_id, metrics)
+                        measure_intrinsic_widths(blocks, dom, extras, cell_id, metrics, mut cache)
                     } else {
                         IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
                     }
@@ -7113,6 +8336,7 @@ priv fn solve_table_children(
                         cw,
                         .None,
                         metrics,
+                        mut cache,
                         mut abs_queue,
                         mut fixed_queue,
                     )
@@ -7150,6 +8374,7 @@ priv fn solve_table_children(
                 inner_w,
                 .None,
                 metrics,
+                mut cache,
                 mut abs_queue,
                 mut fixed_queue,
             )
@@ -7229,6 +8454,7 @@ priv struct NamedLine {
 priv struct ParsedAxisTemplate {
     tracks: Vec<css.GridTrack>
     is_auto_fit: Vec<bool>
+    is_fit_content: Vec<bool>
     named_lines: Vec<NamedLine>
 }
 
@@ -7248,38 +8474,61 @@ priv struct AxisLineSpec {
     named: bool = false
 }
 
-priv fn parse_grid_single_track(tok: str, em_font: f32, root_font: f32) -> css.GridTrack {
+priv fn parse_grid_single_track(
+    tok: str,
+    avail: Option<f32>,
+    em_font: f32,
+    root_font: f32,
+    vw: f32,
+    vh: f32,
+) -> (css.GridTrack, bool) {
     let t = tok.trim()
     let tl = html.ascii_lower(t)
     if tl == "auto" {
-        return css.GridTrack { kind: .Auto }
+        return (css.GridTrack { kind: .Auto }, false)
     }
     if tl == "min-content" {
-        return css.GridTrack { kind: .MinContent }
+        return (css.GridTrack { kind: .MinContent }, false)
     }
     if tl == "max-content" {
-        return css.GridTrack { kind: .MaxContent }
+        return (css.GridTrack { kind: .MaxContent }, false)
+    }
+    if is_css_fit_content_expr(tl) {
+        let iv: view str = t[12..(t.len() - 1)]
+        let inner = iv.to_owned().trim()
+        let arg = parse_grid_single_track(inner, avail, em_font, root_font, vw, vh).0
+        return (css.GridTrack {
+            kind: .MinMax
+            min_kind: .MaxContent
+            max_kind: arg.kind
+            max_value: arg.value
+        }, true)
     }
     if tl.starts_with("minmax(") && tl.ends_with(")") && tl.len() > 8 {
         let iv: view str = t[7..(t.len() - 1)]
         let args = split_top_level_char(iv.to_owned(), ',')
         if args.len() >= 2 {
-            let mn = parse_grid_single_track(args[0], em_font, root_font)
-            let mx = parse_grid_single_track(args[1], em_font, root_font)
-            return css.GridTrack {
+            let mn = parse_grid_single_track(args[0], avail, em_font, root_font, vw, vh).0
+            let mx = parse_grid_single_track(args[1], avail, em_font, root_font, vw, vh).0
+            return (css.GridTrack {
                 kind: .MinMax
                 min_kind: mn.kind
                 min_value: mn.value
                 max_kind: mx.kind
                 max_value: mx.value
-            }
+            }, false)
+        }
+    }
+    if is_css_math_expr(tl) {
+        if eval_css_math(t, avail, em_font, root_font, vw, vh) is .Some(px) {
+            return (css.GridTrack { kind: .Px, value: f32_max(px, 0.0) }, false)
         }
     }
     if tl.ends_with("fr") && tl.len() > 2 {
         let nv: view str = tl[0..(tl.len() - 2)]
         if (try std.num.parse_f64(nv.to_owned().trim())).ok() is .Some(v) {
             if v >= 0.0 {
-                return css.GridTrack { kind: .Fr, value: v.to_f32() }
+                return (css.GridTrack { kind: .Fr, value: v.to_f32() }, false)
             }
         }
     }
@@ -7287,16 +8536,16 @@ priv fn parse_grid_single_track(tok: str, em_font: f32, root_font: f32) -> css.G
         let nv: view str = tl[0..(tl.len() - 1)]
         if (try std.num.parse_f64(nv.to_owned().trim())).ok() is .Some(v) {
             if v >= 0.0 {
-                return css.GridTrack { kind: .Percent, value: v.to_f32() }
+                return (css.GridTrack { kind: .Percent, value: v.to_f32() }, false)
             }
         }
     }
     if parse_extra_length(t, em_font, root_font) is .Some(px) {
         if px >= 0.0 {
-            return css.GridTrack { kind: .Px, value: px }
+            return (css.GridTrack { kind: .Px, value: px }, false)
         }
     }
-    css.GridTrack { kind: .Auto }
+    (css.GridTrack { kind: .Auto }, false)
 }
 
 priv fn auto_repeat_track_size(tr: css.GridTrack, avail: Option<f32>) -> f32 {
@@ -7346,9 +8595,12 @@ priv fn parse_axis_template(
     axis_gap: f32,
     em_font: f32,
     root_font: f32,
+    vw: f32,
+    vh: f32,
 ) -> ParsedAxisTemplate {
     let tracks: Vec<css.GridTrack> = []
     let is_auto_fit: Vec<bool> = []
+    let is_fit_content: Vec<bool> = []
     let named_lines: Vec<NamedLine> = []
 
     if raw_opt is .Some(raw) {
@@ -7372,7 +8624,7 @@ priv fn parse_axis_template(
                     let args = split_top_level_char(iv.to_owned(), ',')
                     if args.len() >= 2 {
                         let rep_s = html.ascii_lower(args[0].trim())
-                        let unit = parse_axis_template(.Some(args[1].clone()), [], 0, avail, axis_gap, em_font, root_font)
+                        let unit = parse_axis_template(.Some(args[1].clone()), [], 0, avail, axis_gap, em_font, root_font, vw, vh)
                         let unit_len = unit.tracks.len()
                         if unit_len > 0 {
                             let is_afit = rep_s == "auto-fit"
@@ -7403,20 +8655,23 @@ priv fn parse_axis_template(
                                         line_idx: base_line + nl.line_idx
                                     })
                                 }
-                                for ut in unit.tracks {
+                                for ui in 0..unit.tracks.len() {
                                     if tracks.len() >= 256 { break }
-                                    tracks.push(ut)
+                                    tracks.push(unit.tracks[ui])
                                     is_auto_fit.push(is_afit)
+                                    is_fit_content.push(unit.is_fit_content[ui])
                                 }
                             }
                         }
                     }
                     continue
                 }
-                tracks.push(parse_grid_single_track(t, em_font, root_font))
+                let parsed = parse_grid_single_track(t, avail, em_font, root_font, vw, vh)
+                tracks.push(parsed.0)
                 is_auto_fit.push(false)
+                is_fit_content.push(parsed.1)
             }
-            return ParsedAxisTemplate { tracks, is_auto_fit, named_lines }
+            return ParsedAxisTemplate { tracks, is_auto_fit, is_fit_content, named_lines }
         }
     }
 
@@ -7424,14 +8679,16 @@ priv fn parse_axis_template(
         for tr in fallback {
             tracks.push(tr)
             is_auto_fit.push(false)
+            is_fit_content.push(false)
         }
     } else if fallback_col_count > 1 {
         for _ in 0..fallback_col_count.to_u64() {
             tracks.push(css.GridTrack { kind: .Fr, value: 1.0 })
             is_auto_fit.push(false)
+            is_fit_content.push(false)
         }
     }
-    ParsedAxisTemplate { tracks, is_auto_fit, named_lines }
+    ParsedAxisTemplate { tracks, is_auto_fit, is_fit_content, named_lines }
 }
 
 priv fn parse_template_areas(raw_opt: Option<str>) -> Vec<NamedAreaEntry> {
@@ -7930,6 +9187,7 @@ priv fn count_active_gaps_in_span(collapsed: Vec<bool>, s0: u64, s1: u64) -> u64
 priv fn size_and_position_grid_axis(
     tracks: Vec<css.GridTrack>,
     is_auto_fit: Vec<bool>,
+    is_fit_content: Vec<bool>,
     item_starts: Vec<u64>,
     item_spans: Vec<u64>,
     item_min_contribs: Vec<f32>,
@@ -8070,8 +9328,13 @@ priv fn size_and_position_grid_axis(
             let need_min = f32_max(item_min_contribs[i], 0.0)
             let need_max = f32_max(item_max_contribs[i], need_min)
             if is_intrinsic[s0] || (avail.is_none() && is_flex[s0]) {
-                let need = if is_min_content_track[s0] { need_min } else { need_max }
-                let cand = if has_limit[s0] { f32_min(need, limit[s0]) } else { need }
+                let is_fc = s0 < is_fit_content.len() && is_fit_content[s0]
+                let cand = if is_fc && has_limit[s0] {
+                    f32_max(need_min, f32_min(need_max, limit[s0]))
+                } else {
+                    let need = if is_min_content_track[s0] { need_min } else { need_max }
+                    if has_limit[s0] { f32_min(need, limit[s0]) } else { need }
+                }
                 if cand > base[s0] { base[s0] = cand }
                 if is_auto_track[s0] {
                     let mcand = if has_limit[s0] { f32_min(need_min, limit[s0]) } else { need_min }
@@ -8145,13 +9408,15 @@ priv fn size_and_position_grid_axis(
     let sizes: Vec<f32> = Vec.with_capacity(t_count)
     for t in 0..t_count { sizes.push(base[t]) }
 
-    // Maximize non-flex tracks with definite growth limit > base (e.g. minmax(50px, 100px)).
+    // Maximize non-flex tracks with definite growth limit > base (e.g. minmax(50px, 100px)),
+    // skipping `fit-content()` tracks which clamp at content max-size.
     if avail is .Some(av) {
         let used_now = total_gap_px
         let grow_cnt: u64 = 0
         for t in 0..t_count {
             used_now += sizes[t]
-            if !collapsed[t] && !is_flex[t] && has_limit[t] && limit[t] > sizes[t] + 0.001 {
+            let is_fc = t < is_fit_content.len() && is_fit_content[t]
+            if !collapsed[t] && !is_flex[t] && !is_fc && has_limit[t] && limit[t] > sizes[t] + 0.001 {
                 grow_cnt += 1
             }
         }
@@ -8159,7 +9424,8 @@ priv fn size_and_position_grid_axis(
         if free_m > 0.001 && grow_cnt > 0 {
             let add = free_m / grow_cnt.to_f32()
             for t in 0..t_count {
-                if !collapsed[t] && !is_flex[t] && has_limit[t] && limit[t] > sizes[t] + 0.001 {
+                let is_fc = t < is_fit_content.len() && is_fit_content[t]
+                if !collapsed[t] && !is_flex[t] && !is_fc && has_limit[t] && limit[t] > sizes[t] + 0.001 {
                     sizes[t] = f32_min(sizes[t] + add, limit[t])
                 }
             }
@@ -8326,14 +9592,26 @@ priv fn size_and_position_grid_axis(
     SizedAxisResult { sizes, starts, ends, collapsed, total_size }
 }
 
-priv fn grid_effective_gaps(st: css.ComputedStyle, extra: LayoutExtra) -> (f32, f32) {
-    let any_ex_gap = extra.row_gap.is_some() || extra.col_gap.is_some()
-    let row_gap = if any_ex_gap {
+priv fn grid_effective_gaps(
+    st: css.ComputedStyle,
+    extra: LayoutExtra,
+    extras: LayoutExtras,
+    col_basis: Option<f32>,
+    row_basis: Option<f32>,
+) -> (f32, f32) {
+    let math_rg = eval_opt_math(extra.raw_row_gap_math, row_basis, st.font_size, extras)
+    let math_cg = eval_opt_math(extra.raw_col_gap_math, col_basis, st.font_size, extras)
+    let any_ex_gap = extra.row_gap.is_some() || extra.col_gap.is_some() || math_rg.is_some() || math_cg.is_some()
+    let row_gap = if math_rg is .Some(v) {
+        f32_max(v, 0.0)
+    } else if any_ex_gap {
         f32_max(extra.row_gap ?? 0.0, 0.0)
     } else {
         f32_max(st.gap, 0.0)
     }
-    let col_gap = if any_ex_gap {
+    let col_gap = if math_cg is .Some(v) {
+        f32_max(v, 0.0)
+    } else if any_ex_gap {
         f32_max(extra.col_gap ?? 0.0, 0.0)
     } else {
         f32_max(st.gap, 0.0)
@@ -8350,17 +9628,15 @@ priv fn measure_grid_intrinsic_widths(
     extra: LayoutExtra,
     kids: Vec<BlockId>,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
 ) -> IntrinsicWidths {
     let _ = dom_id
-    let root_font: f32 = match dom.find_first_tag("html") {
-        .Some(hid) => blocks[0].style.font_size
-        .None => 16.0
-    }
-    let gaps = grid_effective_gaps(st, extra)
+    let root_font = extras.root_font
+    let gaps = grid_effective_gaps(st, extra, extras, .None, .None)
     let row_gap = gaps.0
     let col_gap = gaps.1
-    let col_tpl = parse_axis_template(extra.raw_col_tracks, st.grid_col_tracks, st.grid_columns, .None, col_gap, st.font_size, root_font)
-    let row_tpl = parse_axis_template(extra.raw_row_tracks, st.grid_row_tracks, 0, .None, row_gap, st.font_size, root_font)
+    let col_tpl = parse_axis_template(extra.raw_col_tracks, st.grid_col_tracks, st.grid_columns, .None, col_gap, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+    let row_tpl = parse_axis_template(extra.raw_row_tracks, st.grid_row_tracks, 0, .None, row_gap, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
     let areas = parse_template_areas(extra.raw_template_areas)
 
     let inflow: Vec<BlockId> = []
@@ -8369,15 +9645,17 @@ priv fn measure_grid_intrinsic_widths(
         if p != .Absolute && p != .Fixed { inflow.push(c) }
     }
     let placed = place_grid_items(blocks, extras, inflow, col_tpl, row_tpl, areas)
-    let auto_col = match extra.raw_auto_cols {
-        .Some(rc) => parse_grid_single_track(rc, st.font_size, root_font)
-        .None => css.GridTrack { kind: .Auto }
+    let auto_col_pair = match extra.raw_auto_cols {
+        .Some(rc) => parse_grid_single_track(rc, .None, st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+        .None => (css.GridTrack { kind: .Auto }, false)
     }
     let col_tracks = col_tpl.tracks.clone()
     let col_afit = col_tpl.is_auto_fit.clone()
+    let col_fc = col_tpl.is_fit_content.clone()
     while col_tracks.len() < placed.num_cols {
-        col_tracks.push(auto_col)
+        col_tracks.push(auto_col_pair.0)
         col_afit.push(false)
+        col_fc.push(auto_col_pair.1)
     }
 
     let c_starts: Vec<u64> = Vec.with_capacity(inflow.len())
@@ -8387,7 +9665,7 @@ priv fn measure_grid_intrinsic_widths(
     for i in 0..inflow.len() {
         c_starts.push(placed.placements[i].col_start)
         c_spans.push(placed.placements[i].col_span)
-        let ci = measure_intrinsic_widths(blocks, dom, extras, inflow[i], metrics)
+        let ci = measure_intrinsic_widths(blocks, dom, extras, inflow[i], metrics, mut cache)
         min_contribs.push(f32_max(ci.min_w, 0.0))
         max_contribs.push(f32_max(ci.max_w, 0.0))
     }
@@ -8395,6 +9673,7 @@ priv fn measure_grid_intrinsic_widths(
     let min_axis = size_and_position_grid_axis(
         col_tracks,
         col_afit,
+        col_fc,
         c_starts,
         c_spans,
         min_contribs,
@@ -8408,6 +9687,7 @@ priv fn measure_grid_intrinsic_widths(
     let max_axis = size_and_position_grid_axis(
         col_tracks,
         col_afit,
+        col_fc,
         c_starts,
         c_spans,
         min_contribs,
@@ -8458,6 +9738,7 @@ priv fn solve_grid_2d(
     definite_inner_h: Option<f32>,
     min_inner_h: f32,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
@@ -8476,8 +9757,8 @@ priv fn solve_grid_2d(
     if inflow.is_empty() { return 0.0 }
 
     let extra = get_layout_extra(extras, grid_dom_id)
-    let root_font: f32 = 16.0
-    let gaps = grid_effective_gaps(grid_st, extra)
+    let root_font = extras.root_font
+    let gaps = grid_effective_gaps(grid_st, extra, extras, .Some(inner_w), definite_inner_h)
     let row_gap = gaps.0
     let col_gap = gaps.1
 
@@ -8489,6 +9770,8 @@ priv fn solve_grid_2d(
         col_gap,
         grid_st.font_size,
         root_font,
+        extras.viewport_width,
+        extras.viewport_height,
     )
     let row_tpl = parse_axis_template(
         extra.raw_row_tracks,
@@ -8498,30 +9781,36 @@ priv fn solve_grid_2d(
         row_gap,
         grid_st.font_size,
         root_font,
+        extras.viewport_width,
+        extras.viewport_height,
     )
     let areas = parse_template_areas(extra.raw_template_areas)
     let placed = place_grid_items(blocks, extras, inflow, col_tpl, row_tpl, areas)
 
-    let auto_col = match extra.raw_auto_cols {
-        .Some(rc) => parse_grid_single_track(rc, grid_st.font_size, root_font)
-        .None => css.GridTrack { kind: .Auto }
+    let auto_col_pair = match extra.raw_auto_cols {
+        .Some(rc) => parse_grid_single_track(rc, .Some(inner_w), grid_st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+        .None => (css.GridTrack { kind: .Auto }, false)
     }
-    let auto_row = match extra.raw_auto_rows {
-        .Some(rr) => parse_grid_single_track(rr, grid_st.font_size, root_font)
-        .None => css.GridTrack { kind: .Auto }
+    let auto_row_pair = match extra.raw_auto_rows {
+        .Some(rr) => parse_grid_single_track(rr, definite_inner_h, grid_st.font_size, root_font, extras.viewport_width, extras.viewport_height)
+        .None => (css.GridTrack { kind: .Auto }, false)
     }
 
     let col_tracks = col_tpl.tracks.clone()
     let col_afit = col_tpl.is_auto_fit.clone()
+    let col_fc = col_tpl.is_fit_content.clone()
     while col_tracks.len() < placed.num_cols {
-        col_tracks.push(auto_col)
+        col_tracks.push(auto_col_pair.0)
         col_afit.push(false)
+        col_fc.push(auto_col_pair.1)
     }
     let row_tracks = row_tpl.tracks.clone()
     let row_afit = row_tpl.is_auto_fit.clone()
+    let row_fc = row_tpl.is_fit_content.clone()
     while row_tracks.len() < placed.num_rows {
-        row_tracks.push(auto_row)
+        row_tracks.push(auto_row_pair.0)
         row_afit.push(false)
+        row_fc.push(auto_row_pair.1)
     }
 
     let cols_need_content = for t in 0..col_tracks.len() {
@@ -8546,7 +9835,7 @@ priv fn solve_grid_2d(
         r_starts.push(p.row_start)
         r_spans.push(p.row_span)
         if cols_need_content {
-            let ci = measure_intrinsic_widths(blocks, dom, extras, inflow[i], metrics)
+            let ci = measure_intrinsic_widths(blocks, dom, extras, inflow[i], metrics, mut cache)
             col_min_contribs.push(f32_max(ci.min_w, 0.0))
             col_max_contribs.push(f32_max(ci.max_w, 0.0))
         } else {
@@ -8559,6 +9848,7 @@ priv fn solve_grid_2d(
     let col_axis = size_and_position_grid_axis(
         col_tracks,
         col_afit,
+        col_fc,
         c_starts,
         c_spans,
         col_min_contribs,
@@ -8596,6 +9886,7 @@ priv fn solve_grid_2d(
         let row_axis = size_and_position_grid_axis(
             row_tracks,
             row_afit,
+            row_fc,
             r_starts,
             r_spans,
             zero_contribs,
@@ -8633,8 +9924,8 @@ priv fn solve_grid_2d(
                 .None => parent_ji
             }
             let eff_a = align_self_to_items(cst.align_self) ?? (chints.align_self ?? parent_ai)
-            let has_exp_w = cst.width.is_some() || cst.width_mode != .Auto || chints.width_pct.is_some() || chints.width_intrinsic != .None
-            let has_exp_h = cst.height.is_some() || cst.height_mode != .Auto || chints.height_pct.is_some() || cst.aspect_ratio.is_some()
+            let has_exp_w = cst.width.is_some() || cst.width_mode != .Auto || chints.width_pct.is_some() || chints.width_intrinsic != .None || cex.raw_width_math.is_some() || cex.raw_width_fit.is_some()
+            let has_exp_h = cst.height.is_some() || cst.height_mode != .Auto || chints.height_pct.is_some() || cst.aspect_ratio.is_some() || cex.raw_height_math.is_some()
 
             let forced_w: Option<f32> = if has_exp_w {
                 .None
@@ -8644,7 +9935,7 @@ priv fn solve_grid_2d(
                 if cst.min_width is .Some(mnw) && mnw > 0.0 { sw = f32_max(sw, resolve_box_width(ctag, cst, mnw)) }
                 .Some(sw)
             } else {
-                let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics)
+                let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
                 let stf = f32_min(f32_max(ci.max_w - ml - mr, style_h_extras(cst)), f32_max(area_w - ml - mr, 0.0))
                 .Some(stf)
             }
@@ -8663,6 +9954,7 @@ priv fn solve_grid_2d(
                 area_w,
                 .Some(area_h),
                 metrics,
+                mut cache,
                 mut abs_queue,
                 mut fixed_queue,
             )
@@ -8748,7 +10040,7 @@ priv fn solve_grid_2d(
             .Some(js) => align_self_to_items(js) ?? parent_ji
             .None => parent_ji
         }
-        let has_exp_w = cst.width.is_some() || cst.width_mode != .Auto || chints.width_pct.is_some() || chints.width_intrinsic != .None
+        let has_exp_w = cst.width.is_some() || cst.width_mode != .Auto || chints.width_pct.is_some() || chints.width_intrinsic != .None || cex.raw_width_math.is_some() || cex.raw_width_fit.is_some()
         let forced_w: Option<f32> = if has_exp_w {
             .None
         } else if eff_j == .Stretch && !auto_ml && !auto_mr {
@@ -8757,7 +10049,7 @@ priv fn solve_grid_2d(
             if cst.min_width is .Some(mnw) && mnw > 0.0 { sw = f32_max(sw, resolve_box_width(ctag, cst, mnw)) }
             .Some(sw)
         } else {
-            let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics)
+            let ci = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
             let stf = f32_min(f32_max(ci.max_w - ml - mr, style_h_extras(cst)), f32_max(area_w - ml - mr, 0.0))
             .Some(stf)
         }
@@ -8776,6 +10068,7 @@ priv fn solve_grid_2d(
             area_w,
             definite_inner_h,
             metrics,
+            mut cache,
             mut abs_queue,
             mut fixed_queue,
         )
@@ -8811,6 +10104,7 @@ priv fn solve_grid_2d(
     let row_axis = size_and_position_grid_axis(
         row_tracks,
         row_afit,
+        row_fc,
         r_starts,
         r_spans,
         item_outer_hs,
@@ -8890,6 +10184,7 @@ priv fn solve_block_at(
     avail_width: f32,
     forced_height: Option<f32>,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> f32 {
@@ -8906,6 +10201,7 @@ priv fn solve_block_at(
         avail_width,
         .None,
         metrics,
+        mut cache,
         mut abs_queue,
         mut fixed_queue,
     )
@@ -8969,6 +10265,7 @@ priv fn solve_block_at_opts(
     cb_w: f32,
     cb_h: Option<f32>,
     metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
     mut fixed_queue: Vec<DeferredPos>,
 ) -> BlockSolveResult {
@@ -8978,6 +10275,30 @@ priv fn solve_block_at_opts(
     let dom_id = blocks[idx].dom_id
     let extra = get_layout_extra(extras, dom_id)
     let hints = get_inline_hints(extras, dom_id)
+    if eval_opt_math(extra.raw_margin_left_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.margin.left = v
+    }
+    if eval_opt_math(extra.raw_margin_right_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.margin.right = v
+    }
+    if eval_opt_math(extra.raw_margin_top_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.margin.top = v
+    }
+    if eval_opt_math(extra.raw_margin_bottom_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.margin.bottom = v
+    }
+    if eval_opt_math(extra.raw_padding_left_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.padding.left = f32_max(v, 0.0)
+    }
+    if eval_opt_math(extra.raw_padding_right_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.padding.right = f32_max(v, 0.0)
+    }
+    if eval_opt_math(extra.raw_padding_top_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.padding.top = f32_max(v, 0.0)
+    }
+    if eval_opt_math(extra.raw_padding_bottom_math, .Some(cb_w), st.font_size, extras) is .Some(v) {
+        st.padding.bottom = f32_max(v, 0.0)
+    }
     let bl = style_border_left(st)
     let br = style_border_right(st)
     let bt = style_border_top(st)
@@ -8986,9 +10307,37 @@ priv fn solve_block_at_opts(
     let v_extras = style_v_extras(st)
     let max_box_w = f32_max(avail_width - st.margin.left - st.margin.right, 0.0)
 
-    let eff_w_intrinsic = size_mode_to_intrinsic(st.width_mode, st.fit_content_width, st.width_percent, hints.width_intrinsic)
-    let eff_max_w_intrinsic = size_mode_to_intrinsic(st.max_width_mode, extra.max_width_fit_limit, extra.max_width_fit_pct, hints.max_width_intrinsic)
-    let eff_min_w_intrinsic = size_mode_to_intrinsic(st.min_width_mode, .None, .None, hints.min_width_intrinsic)
+    let eff_w_fit: Option<f32> = match extra.raw_width_fit {
+        .Some(rf) => eval_fit_content_limit(rf, .Some(cb_w), st.font_size, extras)
+        .None => .None
+    }
+    let eff_min_w_fit: Option<f32> = match extra.raw_min_width_fit {
+        .Some(rf) => eval_fit_content_limit(rf, .Some(cb_w), st.font_size, extras)
+        .None => .None
+    }
+    let eff_max_w_fit: Option<f32> = match extra.raw_max_width_fit {
+        .Some(rf) => eval_fit_content_limit(rf, .Some(cb_w), st.font_size, extras)
+        .None => .None
+    }
+    let eff_w_intrinsic = match eff_w_fit {
+        .Some(px) => IntrinsicSize.FitContentPx(px)
+        .None => size_mode_to_intrinsic(st.width_mode, st.fit_content_width, st.width_percent, hints.width_intrinsic)
+    }
+    let eff_max_w_intrinsic = match eff_max_w_fit {
+        .Some(px) => IntrinsicSize.FitContentPx(px)
+        .None => size_mode_to_intrinsic(st.max_width_mode, extra.max_width_fit_limit, extra.max_width_fit_pct, hints.max_width_intrinsic)
+    }
+    let eff_min_w_intrinsic = match eff_min_w_fit {
+        .Some(px) => IntrinsicSize.FitContentPx(px)
+        .None => size_mode_to_intrinsic(st.min_width_mode, .None, .None, hints.min_width_intrinsic)
+    }
+    let eff_w_math = eval_opt_math(extra.raw_width_math, .Some(cb_w), st.font_size, extras)
+    let eff_min_w_math = eval_opt_math(extra.raw_min_width_math, .Some(cb_w), st.font_size, extras)
+    let eff_max_w_math = eval_opt_math(extra.raw_max_width_math, .Some(cb_w), st.font_size, extras)
+    let eff_h_math = eval_opt_math(extra.raw_height_math, cb_h, st.font_size, extras)
+    let eff_min_h_math = eval_opt_math(extra.raw_min_height_math, cb_h, st.font_size, extras)
+    let eff_max_h_math = eval_opt_math(extra.raw_max_height_math, cb_h, st.font_size, extras)
+
     let eff_w_pct: Option<f32> = if st.width_mode == .Percent { st.width_percent } else { hints.width_pct }
     let eff_max_w_pct: Option<f32> = if hints.max_width_pct.is_some() {
         hints.max_width_pct
@@ -9009,32 +10358,38 @@ priv fn solve_block_at_opts(
         f32_max(fw, 0.0)
     } else {
         let w_val = f32_max(max_box_w, 1.0)
-        if st.width is .Some(w) {
+        if eff_w_math is .Some(wm) {
+            w_val = resolve_box_width(tag, st, f32_max(wm, 0.0))
+        } else if st.width is .Some(w) {
             w_val = f32_min(w_val, resolve_box_width(tag, st, f32_max(w, 0.0)))
         } else if eff_w_intrinsic != .None {
-            if resolve_intrinsic_box_width(blocks, dom, extras, bid, eff_w_intrinsic, avail_width, metrics) is .Some(iw) {
+            if resolve_intrinsic_box_width(blocks, dom, extras, bid, eff_w_intrinsic, avail_width, metrics, mut cache) is .Some(iw) {
                 w_val = iw
             }
         } else if eff_w_pct is .Some(wp) {
             w_val = resolve_box_width(tag, st, f32_max(cb_w * wp / 100.0, 0.0))
         } else if extra.display_inline_grid {
-            if resolve_intrinsic_box_width(blocks, dom, extras, bid, .FitContent, avail_width, metrics) is .Some(iw) {
+            if resolve_intrinsic_box_width(blocks, dom, extras, bid, .FitContent, avail_width, metrics, mut cache) is .Some(iw) {
                 w_val = iw
             }
         }
-        if st.max_width is .Some(mw) {
+        if eff_max_w_math is .Some(mw) {
+            w_val = f32_min(w_val, resolve_box_width(tag, st, f32_max(mw, 0.0)))
+        } else if st.max_width is .Some(mw) {
             w_val = f32_min(w_val, resolve_box_width(tag, st, mw))
         } else if eff_max_w_pct is .Some(mwp) {
             w_val = f32_min(w_val, resolve_box_width(tag, st, f32_max(cb_w * mwp / 100.0, 0.0)))
         } else if eff_max_w_intrinsic != .None {
-            if resolve_intrinsic_box_width(blocks, dom, extras, bid, eff_max_w_intrinsic, avail_width, metrics) is .Some(iw) {
+            if resolve_intrinsic_box_width(blocks, dom, extras, bid, eff_max_w_intrinsic, avail_width, metrics, mut cache) is .Some(iw) {
                 w_val = f32_min(w_val, iw)
             }
         }
-        if st.min_width is .Some(mnw) {
+        if eff_min_w_math is .Some(mnw) {
+            w_val = f32_max(w_val, resolve_box_width(tag, st, f32_max(mnw, 0.0)))
+        } else if st.min_width is .Some(mnw) {
             w_val = f32_min(f32_max(max_box_w, 1.0), f32_max(w_val, resolve_box_width(tag, st, mnw)))
         } else if eff_min_w_intrinsic != .None {
-            if resolve_intrinsic_box_width(blocks, dom, extras, bid, eff_min_w_intrinsic, avail_width, metrics) is .Some(iw) {
+            if resolve_intrinsic_box_width(blocks, dom, extras, bid, eff_min_w_intrinsic, avail_width, metrics, mut cache) is .Some(iw) {
                 w_val = f32_max(w_val, iw)
             }
         }
@@ -9061,15 +10416,26 @@ priv fn solve_block_at_opts(
     let is_canvas = blocks[idx].is_canvas
     let fc_opt = blocks[idx].form_control.clone()
 
-    let eff_height_px: Option<f32> = match st.height {
-        .Some(h) => .Some(h)
-        .None => match eff_h_pct {
-            .Some(hp) => match cb_h {
-                .Some(ch) if ch > 0.0 => .Some(ch * hp / 100.0)
-                _ => .None
+    let eff_height_px: Option<f32> = match eff_h_math {
+        .Some(hm) => .Some(f32_max(hm, 0.0))
+        .None => match st.height {
+            .Some(h) => .Some(h)
+            .None => match eff_h_pct {
+                .Some(hp) => match cb_h {
+                    .Some(ch) if ch > 0.0 => .Some(ch * hp / 100.0)
+                    _ => .None
+                }
+                .None => .None
             }
-            .None => .None
         }
+    }
+    let eff_min_height_px: Option<f32> = match eff_min_h_math {
+        .Some(m) => .Some(f32_max(m, 0.0))
+        .None => st.min_height
+    }
+    let eff_max_height_px: Option<f32> = match eff_max_h_math {
+        .Some(m) => .Some(f32_max(m, 0.0))
+        .None => st.max_height
     }
 
     let target_outer_h: f32 = 0.0
@@ -9094,7 +10460,7 @@ priv fn solve_block_at_opts(
             definite_outer_h = .Some(fh)
         }
     }
-    if st.min_height is .Some(mh) {
+    if eff_min_height_px is .Some(mh) {
         if mh > 0.0 {
             target_outer_h = f32_max(target_outer_h, resolve_box_height(tag, st, mh))
         }
@@ -9109,7 +10475,8 @@ priv fn solve_block_at_opts(
         .None => if st.display == .Inline { cb_h } else { .None }
     }
 
-    let is_cb = st.position != .Static
+    let is_fixed_cb = extra.contain.layout || extra.contain.paint
+    let is_cb = st.position != .Static || is_fixed_cb
     let is_grid = is_grid_container(st, extra)
     let eff_flex_reverse = hints.flex_reverse || extra.flex_reverse
     let eff_align_content: Option<css.JustifyContent> = match align_content_to_justify(st.align_content) {
@@ -9117,14 +10484,19 @@ priv fn solve_block_at_opts(
         .None => hints.align_content
     }
     let local_abs: Vec<DeferredPos> = []
+    let local_fixed: Vec<DeferredPos> = []
     let inner_collapsed_mb: f32 = 0.0
+
+    if extra.contain.paint && st.overflow == .Visible {
+        blocks[idx].style.overflow = .Hidden
+    }
 
     let is_clip_zero = st.clip_zero || extra.clip_zero || hints.clip_zero
     let tiny_explicit_h = match eff_height_px {
         .Some(h) => h >= 0.0 && resolve_box_height(tag, st, h) <= 2.0
         .None => match forced_height {
             .Some(fh) => fh >= 0.0 && fh <= 2.0
-            .None => match st.max_height {
+            .None => match eff_max_height_px {
                 .Some(mxh) => mxh >= 0.0 && resolve_box_height(tag, st, mxh) <= 2.0
                 .None => false
             }
@@ -9278,76 +10650,63 @@ priv fn solve_block_at_opts(
                         || st.float_mode != .None
                         || st.position == .Absolute
                         || st.position == .Fixed
+                        || extra.contain.layout
+                        || extra.contain.paint
                         || tag == "td"
                         || tag == "th"
                         || tag == "body"
                         || tag == "html"
+                    let eff_flex_gaps = grid_effective_gaps(st, extra, extras, .Some(f32_max(inner_w, 1.0)), definite_inner_h)
                     let ch = if tag == "table" {
-                        if is_cb {
-                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut local_abs, mut fixed_queue)
+                        if is_fixed_cb {
+                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed)
+                        } else if is_cb {
+                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue)
                         } else {
-                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut abs_queue, mut fixed_queue)
+                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue)
                         }
                     } else if is_grid {
-                        if is_cb {
-                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut local_abs, mut fixed_queue)
+                        if is_fixed_cb {
+                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed)
+                        } else if is_cb {
+                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue)
                         } else {
-                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut abs_queue, mut fixed_queue)
+                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue)
                         }
                     } else if st.display == .Flex && st.flex_direction == .Column {
                         let has_exp_h = eff_height_px.is_some() || forced_height.is_some()
-                        if is_cb {
+                        if is_fixed_cb {
                             solve_flex_column(
-                                mut blocks,
-                                dom,
-                                extras,
-                                st.flex_wrap,
-                                eff_flex_reverse,
-                                has_exp_h,
-                                children,
-                                content_x,
-                                content_y,
-                                f32_max(inner_w, 1.0),
-                                st.gap,
-                                st.justify_content,
-                                st.align_items,
-                                min_inner_h,
-                                metrics,
-                                mut local_abs,
-                                mut fixed_queue,
+                                mut blocks, dom, extras, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse, has_exp_h,
+                                children, content_x, content_y, f32_max(inner_w, 1.0), eff_flex_gaps.0, eff_flex_gaps.1,
+                                st.justify_content, st.align_items, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed,
+                            )
+                        } else if is_cb {
+                            solve_flex_column(
+                                mut blocks, dom, extras, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse, has_exp_h,
+                                children, content_x, content_y, f32_max(inner_w, 1.0), eff_flex_gaps.0, eff_flex_gaps.1,
+                                st.justify_content, st.align_items, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue,
                             )
                         } else {
                             solve_flex_column(
-                                mut blocks,
-                                dom,
-                                extras,
-                                st.flex_wrap,
-                                eff_flex_reverse,
-                                has_exp_h,
-                                children,
-                                content_x,
-                                content_y,
-                                f32_max(inner_w, 1.0),
-                                st.gap,
-                                st.justify_content,
-                                st.align_items,
-                                min_inner_h,
-                                metrics,
-                                mut abs_queue,
-                                mut fixed_queue,
+                                mut blocks, dom, extras, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse, has_exp_h,
+                                children, content_x, content_y, f32_max(inner_w, 1.0), eff_flex_gaps.0, eff_flex_gaps.1,
+                                st.justify_content, st.align_items, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue,
                             )
                         }
                     } else {
                         let collapse_bottom = !enclose
                             && eff_height_px.is_none()
                             && forced_height.is_none()
-                            && st.min_height.is_none()
+                            && eff_min_height_px.is_none()
                             && st.padding.bottom <= 0.0
                             && bb <= 0.0
-                        let sres = if is_cb {
-                            solve_vertical_stack(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), child_cb_h, enclose, collapse_bottom, metrics, mut local_abs, mut fixed_queue)
+                        let sres = if is_fixed_cb {
+                            solve_vertical_stack(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), child_cb_h, enclose, collapse_bottom, metrics, mut cache, mut local_abs, mut local_fixed)
+                        } else if is_cb {
+                            solve_vertical_stack(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), child_cb_h, enclose, collapse_bottom, metrics, mut cache, mut local_abs, mut fixed_queue)
                         } else {
-                            solve_vertical_stack(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), child_cb_h, enclose, collapse_bottom, metrics, mut abs_queue, mut fixed_queue)
+                            solve_vertical_stack(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), child_cb_h, enclose, collapse_bottom, metrics, mut cache, mut abs_queue, mut fixed_queue)
                         }
                         inner_collapsed_mb = sres.collapsed_mb
                         f32_max(sres.end_y - content_y, 0.0)
@@ -9361,57 +10720,34 @@ priv fn solve_block_at_opts(
                     ch
                 }
                 .FlexRow { children } => {
+                    let eff_flex_gaps = grid_effective_gaps(st, extra, extras, .Some(f32_max(inner_w, 1.0)), definite_inner_h)
                     let fh = if is_grid {
-                        if is_cb {
-                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut local_abs, mut fixed_queue)
+                        if is_fixed_cb {
+                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed)
+                        } else if is_cb {
+                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue)
                         } else {
-                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut abs_queue, mut fixed_queue)
+                            solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue)
                         }
                     } else {
-                        let has_exp_w = st.width.is_some() || st.max_width.is_some() || forced_width.is_some() || eff_w_pct.is_some()
-                        if is_cb {
+                        let has_exp_w = st.width.is_some() || st.max_width.is_some() || forced_width.is_some() || eff_w_pct.is_some() || eff_w_math.is_some() || eff_max_w_math.is_some()
+                        if is_fixed_cb {
                             solve_flex_row(
-                                mut blocks,
-                                dom,
-                                extras,
-                                tag,
-                                has_exp_w,
-                                st.flex_wrap,
-                                eff_flex_reverse,
-                                eff_align_content,
-                                children,
-                                content_x,
-                                content_y,
-                                f32_max(inner_w, 1.0),
-                                st.gap,
-                                st.justify_content,
-                                st.align_items,
-                                min_inner_h,
-                                metrics,
-                                mut local_abs,
-                                mut fixed_queue,
+                                mut blocks, dom, extras, tag, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse,
+                                eff_align_content, children, content_x, content_y, f32_max(inner_w, 1.0), eff_flex_gaps.1, eff_flex_gaps.0,
+                                st.justify_content, st.align_items, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed,
+                            )
+                        } else if is_cb {
+                            solve_flex_row(
+                                mut blocks, dom, extras, tag, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse,
+                                eff_align_content, children, content_x, content_y, f32_max(inner_w, 1.0), eff_flex_gaps.1, eff_flex_gaps.0,
+                                st.justify_content, st.align_items, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue,
                             )
                         } else {
                             solve_flex_row(
-                                mut blocks,
-                                dom,
-                                extras,
-                                tag,
-                                has_exp_w,
-                                st.flex_wrap,
-                                eff_flex_reverse,
-                                eff_align_content,
-                                children,
-                                content_x,
-                                content_y,
-                                f32_max(inner_w, 1.0),
-                                st.gap,
-                                st.justify_content,
-                                st.align_items,
-                                min_inner_h,
-                                metrics,
-                                mut abs_queue,
-                                mut fixed_queue,
+                                mut blocks, dom, extras, tag, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse,
+                                eff_align_content, children, content_x, content_y, f32_max(inner_w, 1.0), eff_flex_gaps.1, eff_flex_gaps.0,
+                                st.justify_content, st.align_items, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue,
                             )
                         }
                     }
@@ -9427,7 +10763,7 @@ priv fn solve_block_at_opts(
         }
     }
 
-    let natural_box_h = v_extras + content_h
+    let natural_box_h = if extra.contain.size { v_extras } else { v_extras + content_h }
     let box_h = natural_box_h
     if img_opt.is_none() && !has_svg && !is_canvas {
         if eff_height_px is .Some(h) {
@@ -9446,7 +10782,7 @@ priv fn solve_block_at_opts(
                 box_h = fh
             }
         }
-        if st.max_height is .Some(mxh) {
+        if eff_max_height_px is .Some(mxh) {
             if mxh >= 0.0 {
                 box_h = f32_min(box_h, resolve_box_height(tag, st, mxh))
             }
@@ -9456,7 +10792,7 @@ priv fn solve_block_at_opts(
         {
             box_h = f32_min(box_h, natural_box_h)
         }
-        if st.min_height is .Some(mh) {
+        if eff_min_height_px is .Some(mh) {
             if mh > 0.0 {
                 box_h = f32_max(box_h, resolve_box_height(tag, st, mh))
             }
@@ -9475,18 +10811,11 @@ priv fn solve_block_at_opts(
         let abs_cb_w = f32_max(box_w - bl - br, 1.0)
         let abs_cb_h = f32_max(box_h - bt - bb, 1.0)
         for dp in local_abs {
-            solve_out_of_flow(
-                mut blocks,
-                dom,
-                extras,
-                dp,
-                cb_x,
-                cb_y,
-                abs_cb_w,
-                abs_cb_h,
-                metrics,
-                mut fixed_queue,
-            )
+            if is_fixed_cb {
+                solve_out_of_flow(mut blocks, dom, extras, dp, cb_x, cb_y, abs_cb_w, abs_cb_h, metrics, mut cache, mut local_fixed)
+            } else {
+                solve_out_of_flow(mut blocks, dom, extras, dp, cb_x, cb_y, abs_cb_w, abs_cb_h, metrics, mut cache, mut fixed_queue)
+            }
         }
     }
 
@@ -9533,6 +10862,19 @@ priv fn solve_block_at_opts(
         let tr_dy = st.translate_y + (st.translate_y_pct / 100.0) * box_h
         if tr_dx != 0.0 || tr_dy != 0.0 {
             offset_block_subtree(mut blocks, bid, tr_dx, tr_dy)
+        }
+    }
+    if is_fixed_cb && !local_fixed.is_empty() {
+        let final_rect = blocks[idx].rect
+        let cb_x = final_rect.x + bl
+        let cb_y = final_rect.y + bt
+        let fix_cb_w = f32_max(final_rect.width - bl - br, 1.0)
+        let fix_cb_h = f32_max(final_rect.height - bt - bb, 1.0)
+        while !local_fixed.is_empty() {
+            let batch = std.mem.take(mut local_fixed)
+            for dp in batch {
+                solve_out_of_flow(mut blocks, dom, extras, dp, cb_x, cb_y, fix_cb_w, fix_cb_h, metrics, mut cache, mut local_fixed)
+            }
         }
     }
     let out_mb = if inner_collapsed_mb != 0.0 {

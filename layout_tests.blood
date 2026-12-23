@@ -2441,6 +2441,429 @@ test "shadow DOM host traverses shadow root children with default and named slot
     assert !dumped.contains("Closed light")
 }
 
+test "round_display_doc eliminates subpixel seams across flex, grid, block stacks, lines, and HiDPI scales" {
+    // 1. 3-column 1fr CSS Grid & 3-item flex-grow row in 100px container (33.333px each)
+    let markup = """
+        <html><body style="margin: 0; padding: 0;">
+            <div id="grid" style="display: grid; grid-template-columns: 1fr 1fr 1fr; width: 100px;">
+                <div id="g0" style="height: 20px;"></div>
+                <div id="g1" style="height: 20px;"></div>
+                <div id="g2" style="height: 20px;"></div>
+            </div>
+            <div id="flex" style="display: flex; width: 100px;">
+                <div id="f0" style="flex-grow: 1; height: 20px;"></div>
+                <div id="f1" style="flex-grow: 1; height: 20px;"></div>
+                <div id="f2" style="flex-grow: 1; height: 20px;"></div>
+            </div>
+            <p id="p0" style="margin: 0;">Line 0 <a href="/a">A</a></p>
+            <p id="p1" style="margin: 0;">Line 1</p>
+            <p id="p2" style="margin: 0;">Line 2</p>
+            <p id="p3" style="margin: 0;">Line 3</p>
+            <p id="p4" style="margin: 0;">Line 4</p>
+        </body></html>
+        """
+    let raw = layout_html(markup, "https://example.org/round.html", 100.0)?
+    // Unrounded preserves exact fractional floats
+    let .Some(g0_raw_i) = find_block_idx_by_element_id(raw, "g0") else { assert false; return }
+    let .Some(p0_raw_i) = find_block_idx_by_element_id(raw, "p0") else { assert false; return }
+    assert approx_eq(raw.blocks[g0_raw_i].rect.width, 33.3333, 0.02)
+    assert approx_eq(raw.blocks[p0_raw_i].rect.height, 24.8, 0.01)
+
+    // Cumulative 1px rounding eliminates seams and drift
+    let doc = layout_html(markup, "https://example.org/round.html", 100.0)?
+    round_display_doc(mut doc)
+
+    let .Some(gi0) = find_block_idx_by_element_id(doc, "g0") else { assert false; return }
+    let .Some(gi1) = find_block_idx_by_element_id(doc, "g1") else { assert false; return }
+    let .Some(gi2) = find_block_idx_by_element_id(doc, "g2") else { assert false; return }
+    let gr0 = doc.blocks[gi0].rect
+    let gr1 = doc.blocks[gi1].rect
+    let gr2 = doc.blocks[gi2].rect
+    assert gr0.x == 0.0 && gr0.width == 33.0
+    assert gr1.x == 33.0 && gr1.width == 34.0
+    assert gr2.x == 67.0 && gr2.width == 33.0
+    assert gr0.x + gr0.width == gr1.x
+    assert gr1.x + gr1.width == gr2.x
+    assert gr2.x + gr2.width == 100.0
+
+    let .Some(fi0) = find_block_idx_by_element_id(doc, "f0") else { assert false; return }
+    let .Some(fi1) = find_block_idx_by_element_id(doc, "f1") else { assert false; return }
+    let .Some(fi2) = find_block_idx_by_element_id(doc, "f2") else { assert false; return }
+    let fr0 = doc.blocks[fi0].rect
+    let fr1 = doc.blocks[fi1].rect
+    let fr2 = doc.blocks[fi2].rect
+    assert fr0.x == 0.0 && fr0.width == 33.0
+    assert fr1.x == 33.0 && fr1.width == 34.0
+    assert fr2.x == 67.0 && fr2.width == 33.0
+    assert fr2.x + fr2.width == 100.0
+
+    // 5 stacked 24.8px paragraphs (total 124.0px): zero vertical seams and exact total bottom
+    let .Some(pi0) = find_block_idx_by_element_id(doc, "p0") else { assert false; return }
+    let .Some(pi1) = find_block_idx_by_element_id(doc, "p1") else { assert false; return }
+    let .Some(pi2) = find_block_idx_by_element_id(doc, "p2") else { assert false; return }
+    let .Some(pi3) = find_block_idx_by_element_id(doc, "p3") else { assert false; return }
+    let .Some(pi4) = find_block_idx_by_element_id(doc, "p4") else { assert false; return }
+    let pr0 = doc.blocks[pi0].rect
+    let pr1 = doc.blocks[pi1].rect
+    let pr2 = doc.blocks[pi2].rect
+    let pr3 = doc.blocks[pi3].rect
+    let pr4 = doc.blocks[pi4].rect
+    assert pr0.y + pr0.height == pr1.y
+    assert pr1.y + pr1.height == pr2.y
+    assert pr2.y + pr2.height == pr3.y
+    assert pr3.y + pr3.height == pr4.y
+    assert pr4.y + pr4.height == doc.content_height
+    assert doc.content_height == 164.0
+    assert !doc.blocks[pi0].lines.is_empty()
+    assert doc.blocks[pi0].lines[0].y == std.f32.round(doc.blocks[pi0].lines[0].y)
+    assert !doc.blocks[pi0].link_boxes.is_empty()
+    assert doc.blocks[pi0].link_boxes[0].rect.x == std.f32.round(doc.blocks[pi0].link_boxes[0].rect.x)
+
+    // Idempotent via method wrapper
+    let before_g1 = doc.blocks[gi1].rect
+    let before_h = doc.content_height
+    doc.round_layout()
+    assert doc.blocks[gi1].rect == before_g1
+    assert doc.content_height == before_h
+
+    // HiDPI 2x scale quantizes to 0.5px increments without seams
+    let hidpi = layout_html(markup, "https://example.org/round.html", 100.0)?
+    round_display_doc_scaled(mut hidpi, 2.0)
+    let .Some(h0i) = find_block_idx_by_element_id(hidpi, "g0") else { assert false; return }
+    let .Some(h1i) = find_block_idx_by_element_id(hidpi, "g1") else { assert false; return }
+    let .Some(h2i) = find_block_idx_by_element_id(hidpi, "g2") else { assert false; return }
+    let h0 = hidpi.blocks[h0i].rect
+    let h1 = hidpi.blocks[h1i].rect
+    let h2 = hidpi.blocks[h2i].rect
+    assert h0.width == 33.5 && h1.x == 33.5 && h1.width == 33.0 && h2.x == 66.5 && h2.width == 33.5
+    assert h2.x + h2.width == 100.0
+}
+
+test "per-node LayoutCache matches uncached layout bit-for-bit and prevents exponential re-measurement" {
+    // Verify all 9 Taffy slot indices (0..=8)
+    assert compute_cache_slot(.None, .None, .Definite(100.0), .Definite(50.0)) == 0
+    assert compute_cache_slot(.None, .None, .Definite(100.0), .MinContent) == 1
+    assert compute_cache_slot(.None, .None, .Definite(100.0), .MaxContent) == 2
+    assert compute_cache_slot(.None, .None, .MinContent, .Definite(50.0)) == 3
+    assert compute_cache_slot(.None, .None, .MinContent, .MinContent) == 4
+    assert compute_cache_slot(.None, .None, .MinContent, .MaxContent) == 5
+    assert compute_cache_slot(.None, .None, .MaxContent, .Definite(50.0)) == 6
+    assert compute_cache_slot(.None, .None, .MaxContent, .MinContent) == 7
+    assert compute_cache_slot(.None, .None, .MaxContent, .MaxContent) == 8
+    assert compute_cache_slot(.Some(80.0), .None, .MaxContent, .MinContent) == 1
+
+    let markup = """
+        <html><body>
+            <div style="display: grid; grid-template-columns: auto fit-content(220px) 1fr; gap: 10px; justify-items: start;">
+                <div style="display: flex; gap: 8px; justify-content: center;">
+                    <p style="margin: 0; flex-grow: 1;">Alpha beta gamma</p>
+                    <div style="width: fit-content; padding: 4px;"><p style="margin: 0;">Badge</p></div>
+                </div>
+                <div style="display: grid; grid-template-columns: min-content max-content; gap: 6px;">
+                    <p style="margin: 0;">Short</p>
+                    <p style="margin: 0;">Longer grid cell content</p>
+                </div>
+                <table>
+                    <tr><td>Cell A</td><td>Cell B with text</td></tr>
+                    <tr><td>Row 2 A</td><td>Row 2 B</td></tr>
+                </table>
+            </div>
+            <div style="float: left; padding: 6px;"><p style="margin: 0;">Floated box</p></div>
+            <p>Adjacent paragraph next to float.</p>
+        </body></html>
+        """
+    let url = std.url.parse("https://example.org/cache-parity.html")?
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let cached_pair = build_display_doc_internal(dom, styles, url, 800.0, FontMetricsSpec {}, true)
+    let uncached_pair = build_display_doc_internal(dom, styles, url, 800.0, FontMetricsSpec {}, false)
+    let cdoc = cached_pair.0
+    let cstats = cached_pair.1
+    let udoc = uncached_pair.0
+
+    assert cstats.hits > 0
+    assert cdoc.content_height == udoc.content_height
+    assert cdoc.blocks.len() == udoc.blocks.len()
+    for i in 0..cdoc.blocks.len() {
+        assert cdoc.blocks[i].rect == udoc.blocks[i].rect
+        assert cdoc.blocks[i].lines.len() == udoc.blocks[i].lines.len()
+        for li in 0..cdoc.blocks[i].lines.len() {
+            assert cdoc.blocks[i].lines[li] == udoc.blocks[i].lines[li]
+        }
+        assert cdoc.blocks[i].link_boxes.len() == udoc.blocks[i].link_boxes.len()
+    }
+
+    // Deeply nested 14-level alternating Grid(auto)/Flex(flex-grow:1) tree:
+    // Without caching, intrinsic measurement is O(2^14); with per-node cache, misses stay O(N).
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("<html><body>")
+    for lvl in 0..14 {
+        if lvl % 2 == 0 {
+            deep.push_str("<div style=\"display: grid; grid-template-columns: auto auto; justify-items: start;\"><p style=\"margin:0;\">L</p>")
+        } else {
+            deep.push_str("<div style=\"display: flex;\"><p style=\"margin:0; flex-grow: 1;\">F</p>")
+        }
+    }
+    deep.push_str("<p id=\"leaf\" style=\"margin:0;\">LeafText</p>")
+    for _ in 0..14 {
+        deep.push_str("</div>")
+    }
+    deep.push_str("</body></html>")
+    let deep_html = deep.to_str() ?? ""
+    let d_dom = html.parse_html(deep_html)
+    let d_styles = css.resolve_styles(d_dom, css.Palette.dark())
+    let d_pair = build_display_doc_internal(d_dom, d_styles, url, 800.0, FontMetricsSpec {}, true)
+    let d_doc = d_pair.0
+    let d_stats = d_pair.1
+    assert d_stats.hits >= 20
+    assert d_stats.misses <= d_doc.blocks.len() * 5
+    let .Some(leaf_i) = find_block_idx_by_element_id(d_doc, "leaf") else { assert false; return }
+    assert d_doc.blocks[leaf_i].rect.width > 0.0
+}
+
+test "CSS math sizing evaluates percentage-mixed calc, min, max, clamp, and fit-content across block, flex, and grid" {
+    let markup = """
+        <html><head><style>
+            .calc-w { width: calc(50% - 20px); height: 20px; }
+            .min-w { width: min(100% - 32px, 600px); height: 20px; }
+            .max-w { width: max(200px, 25%); height: 20px; }
+            .clamp-w { width: clamp(160px, 50% - 16px, 320px); height: 20px; }
+            .override-base { width: calc(50% - 20px); height: 20px; }
+            #override-win { width: 220px; }
+            .calc-box { margin-left: calc(25% - 10px); padding: calc(5% + 4px) 10px; width: 100px; height: 20px; }
+            .fit-math { width: fit-content(calc(50% - 40px)); }
+            .parent-h { width: 400px; height: 200px; }
+            .child-h { width: 100px; height: calc(100% - 40px); }
+            .flex-math { display: flex; width: 400px; gap: calc(5% + 0px); }
+            .flex-math > div { flex-basis: calc(50% - 10px); height: 30px; }
+            .grid-math { display: grid; width: 600px; grid-template-columns: calc(25% - 10px) fit-content(180px) 1fr; gap: 10px; }
+        </style></head><body style="margin: 0;">
+            <div id="cw" class="calc-w"></div>
+            <div id="mnw" class="min-w"></div>
+            <div id="mxw" class="max-w"></div>
+            <div id="clw" class="clamp-w"></div>
+            <div id="override-win" class="override-base"></div>
+            <div id="cbox" class="calc-box"></div>
+            <div id="fmath" class="fit-math"><p style="margin: 0;">A very long sentence that exceeds three hundred sixty pixels easily when laid out on one single line of text</p></div>
+            <div class="parent-h"><div id="ch" class="child-h"></div></div>
+            <div class="flex-math"><div id="fm0"></div><div id="fm1"></div></div>
+            <div class="grid-math">
+                <div id="gm0" style="height: 20px;"></div>
+                <p id="gm1" style="margin: 0;">Hi</p>
+                <div id="gm2" style="height: 20px;"></div>
+            </div>
+            <div class="grid-math">
+                <div id="gl0" style="height: 20px;"></div>
+                <p id="gl1" style="margin: 0;">A much longer text inside fit-content grid track that should clamp at 180px</p>
+                <div id="gl2" style="height: 20px;"></div>
+            </div>
+        </body></html>
+        """
+    let doc = layout_html(markup, "https://example.org/math.html", 800.0)?
+
+    let .Some(i_cw) = find_block_idx_by_element_id(doc, "cw") else { assert false; return }
+    let .Some(i_mnw) = find_block_idx_by_element_id(doc, "mnw") else { assert false; return }
+    let .Some(i_mxw) = find_block_idx_by_element_id(doc, "mxw") else { assert false; return }
+    let .Some(i_clw) = find_block_idx_by_element_id(doc, "clw") else { assert false; return }
+    let .Some(i_ov) = find_block_idx_by_element_id(doc, "override-win") else { assert false; return }
+    let .Some(i_cb) = find_block_idx_by_element_id(doc, "cbox") else { assert false; return }
+    let .Some(i_fm) = find_block_idx_by_element_id(doc, "fmath") else { assert false; return }
+    let .Some(i_ch) = find_block_idx_by_element_id(doc, "ch") else { assert false; return }
+    let .Some(i_fm0) = find_block_idx_by_element_id(doc, "fm0") else { assert false; return }
+    let .Some(i_fm1) = find_block_idx_by_element_id(doc, "fm1") else { assert false; return }
+    let .Some(i_gm0) = find_block_idx_by_element_id(doc, "gm0") else { assert false; return }
+    let .Some(i_gm1) = find_block_idx_by_element_id(doc, "gm1") else { assert false; return }
+    let .Some(i_gm2) = find_block_idx_by_element_id(doc, "gm2") else { assert false; return }
+    let .Some(i_gl1) = find_block_idx_by_element_id(doc, "gl1") else { assert false; return }
+
+    // At 800px viewport:
+    // calc(50% - 20px) = 380
+    assert approx_eq(doc.blocks[i_cw].rect.width, 380.0, 0.1)
+    // min(800 - 32, 600) = 600
+    assert approx_eq(doc.blocks[i_mnw].rect.width, 600.0, 0.1)
+    // max(200, 200) = 200
+    assert approx_eq(doc.blocks[i_mxw].rect.width, 200.0, 0.1)
+    // clamp(160, 400 - 16 = 384, 320) = 320
+    assert approx_eq(doc.blocks[i_clw].rect.width, 320.0, 0.1)
+    // Higher-specificity non-math width: 220px overrides calc()
+    assert approx_eq(doc.blocks[i_ov].rect.width, 220.0, 0.1)
+    // margin-left: calc(25% - 10px) = 190; padding-top/bottom: calc(5% + 4px) = 44 (total h = 20 + 88 = 108)
+    assert approx_eq(doc.blocks[i_cb].rect.x, 190.0, 0.1)
+    assert approx_eq(doc.blocks[i_cb].rect.height, 108.0, 0.1)
+    // fit-content(calc(50% - 40px)) = fit-content(360px) -> clamps long sentence to 360px
+    assert approx_eq(doc.blocks[i_fm].rect.width, 360.0, 0.5)
+    // height: calc(100% - 40px) inside 200px parent = 160px
+    assert approx_eq(doc.blocks[i_ch].rect.height, 160.0, 0.1)
+    // flex-basis: calc(50% - 10px) in 400px flex row = 190px each, gap = calc(5% + 0px) = 20px -> 190 + 20 + 190 = 400
+    assert approx_eq(doc.blocks[i_fm0].rect.width, 190.0, 0.1)
+    assert approx_eq(doc.blocks[i_fm1].rect.x, 210.0, 0.1)
+    assert approx_eq(doc.blocks[i_fm1].rect.width, 190.0, 0.1)
+    // grid-template-columns: calc(25% - 10px)=140px, fit-content(180px), 1fr
+    assert approx_eq(doc.blocks[i_gm0].rect.width, 140.0, 0.1)
+    // Short text "Hi" stays compact (well under 180px) and 1fr absorbs the rest
+    assert doc.blocks[i_gm1].rect.width < 40.0
+    assert doc.blocks[i_gm2].rect.width > 400.0
+    // Long text clamps to 180px
+    assert approx_eq(doc.blocks[i_gl1].rect.width, 180.0, 0.5)
+
+    // Re-check responsive min() and clamp() at 400px viewport:
+    // min(400 - 32 = 368, 600) = 368; clamp(160, 200 - 16 = 184, 320) = 184
+    let narrow = layout_html(markup, "https://example.org/math.html", 400.0)?
+    let .Some(n_mnw) = find_block_idx_by_element_id(narrow, "mnw") else { assert false; return }
+    let .Some(n_clw) = find_block_idx_by_element_id(narrow, "clw") else { assert false; return }
+    assert approx_eq(narrow.blocks[n_mnw].rect.width, 368.0, 0.1)
+    assert approx_eq(narrow.blocks[n_clw].rect.width, 184.0, 0.1)
+}
+
+test "flexbox supports flex-wrap balance, balance-reverse, wrap-reverse, and flex-flow" {
+    let markup = """
+        <html><head><style>
+            .row { display: flex; width: 350px; gap: 10px; }
+            .row > div { width: 100px; height: 40px; }
+            .wrap { flex-wrap: wrap; }
+            .bal { flex-wrap: balance; }
+            .bal-rev { flex-wrap: balance-reverse; }
+            .wrap-rev { flex-wrap: wrap-reverse; }
+            .flow-bal { flex-flow: row balance; }
+            .seven { display: flex; width: 350px; gap: 0px; flex-wrap: balance; }
+            .seven > div { width: 100px; height: 30px; }
+            .col-bal { display: flex; flex-direction: column; flex-wrap: balance; height: 170px; width: 300px; gap: 10px; }
+            .col-bal > div { width: 50px; height: 50px; }
+        </style></head><body style="margin: 0;">
+            <div class="row wrap"><div id="w0"></div><div id="w1"></div><div id="w2"></div><div id="w3"></div></div>
+            <div class="row bal"><div id="b0"></div><div id="b1"></div><div id="b2"></div><div id="b3"></div></div>
+            <div class="row bal-rev"><div id="br0"></div><div id="br1"></div><div id="br2"></div><div id="br3"></div></div>
+            <div class="row wrap-rev"><div id="wr0"></div><div id="wr1"></div><div id="wr2"></div><div id="wr3"></div></div>
+            <div class="row flow-bal"><div id="fb0"></div><div id="fb1"></div><div id="fb2"></div><div id="fb3"></div></div>
+            <div class="seven"><div id="s0"></div><div id="s1"></div><div id="s2"></div><div id="s3"></div><div id="s4"></div><div id="s5"></div><div id="s6"></div></div>
+            <div class="col-bal"><div id="cb0"></div><div id="cb1"></div><div id="cb2"></div><div id="cb3"></div></div>
+        </body></html>
+        """
+    let doc = layout_html(markup, "https://example.org/flex-balance.html", 800.0)?
+
+    // Greedy wrap: [3, 1] -> w0, w1, w2 on line 0; w3 on line 1
+    let .Some(iw0) = find_block_idx_by_element_id(doc, "w0") else { assert false; return }
+    let .Some(iw2) = find_block_idx_by_element_id(doc, "w2") else { assert false; return }
+    let .Some(iw3) = find_block_idx_by_element_id(doc, "w3") else { assert false; return }
+    assert approx_eq(doc.blocks[iw0].rect.y, doc.blocks[iw2].rect.y, 0.1)
+    assert doc.blocks[iw3].rect.y > doc.blocks[iw2].rect.y + 30.0
+
+    // flex-wrap: balance: [2, 2] -> b0, b1 on line 0; b2, b3 on line 1
+    let .Some(ib0) = find_block_idx_by_element_id(doc, "b0") else { assert false; return }
+    let .Some(ib1) = find_block_idx_by_element_id(doc, "b1") else { assert false; return }
+    let .Some(ib2) = find_block_idx_by_element_id(doc, "b2") else { assert false; return }
+    let .Some(ib3) = find_block_idx_by_element_id(doc, "b3") else { assert false; return }
+    assert approx_eq(doc.blocks[ib0].rect.y, doc.blocks[ib1].rect.y, 0.1)
+    assert approx_eq(doc.blocks[ib2].rect.y, doc.blocks[ib3].rect.y, 0.1)
+    assert doc.blocks[ib2].rect.y > doc.blocks[ib0].rect.y + 30.0
+    assert approx_eq(doc.blocks[ib2].rect.x, 0.0, 0.1)
+
+    // flex-wrap: balance-reverse: [2, 2] with line 1 (br2, br3) placed ABOVE line 0 (br0, br1)
+    let .Some(ibr0) = find_block_idx_by_element_id(doc, "br0") else { assert false; return }
+    let .Some(ibr1) = find_block_idx_by_element_id(doc, "br1") else { assert false; return }
+    let .Some(ibr2) = find_block_idx_by_element_id(doc, "br2") else { assert false; return }
+    let .Some(ibr3) = find_block_idx_by_element_id(doc, "br3") else { assert false; return }
+    assert approx_eq(doc.blocks[ibr2].rect.y, doc.blocks[ibr3].rect.y, 0.1)
+    assert approx_eq(doc.blocks[ibr0].rect.y, doc.blocks[ibr1].rect.y, 0.1)
+    assert doc.blocks[ibr2].rect.y + 30.0 < doc.blocks[ibr0].rect.y
+
+    // flex-wrap: wrap-reverse: [3, 1] with line 1 (wr3) ABOVE line 0 (wr0, wr1, wr2)
+    let .Some(iwr0) = find_block_idx_by_element_id(doc, "wr0") else { assert false; return }
+    let .Some(iwr2) = find_block_idx_by_element_id(doc, "wr2") else { assert false; return }
+    let .Some(iwr3) = find_block_idx_by_element_id(doc, "wr3") else { assert false; return }
+    assert approx_eq(doc.blocks[iwr0].rect.y, doc.blocks[iwr2].rect.y, 0.1)
+    assert doc.blocks[iwr3].rect.y + 30.0 < doc.blocks[iwr0].rect.y
+
+    // flex-flow: row balance -> [2, 2]
+    let .Some(ifb1) = find_block_idx_by_element_id(doc, "fb1") else { assert false; return }
+    let .Some(ifb2) = find_block_idx_by_element_id(doc, "fb2") else { assert false; return }
+    assert doc.blocks[ifb2].rect.y > doc.blocks[ifb1].rect.y + 30.0
+
+    // 7 items of 100px in 350px -> balanced into [3, 2, 2] (not greedy [3, 3, 1])
+    let .Some(is0) = find_block_idx_by_element_id(doc, "s0") else { assert false; return }
+    let .Some(is2) = find_block_idx_by_element_id(doc, "s2") else { assert false; return }
+    let .Some(is3) = find_block_idx_by_element_id(doc, "s3") else { assert false; return }
+    let .Some(is4) = find_block_idx_by_element_id(doc, "s4") else { assert false; return }
+    let .Some(is5) = find_block_idx_by_element_id(doc, "s5") else { assert false; return }
+    let .Some(is6) = find_block_idx_by_element_id(doc, "s6") else { assert false; return }
+    assert approx_eq(doc.blocks[is0].rect.y, doc.blocks[is2].rect.y, 0.1)
+    assert doc.blocks[is3].rect.y > doc.blocks[is2].rect.y + 20.0
+    assert approx_eq(doc.blocks[is3].rect.y, doc.blocks[is4].rect.y, 0.1)
+    assert doc.blocks[is5].rect.y > doc.blocks[is4].rect.y + 20.0
+    assert approx_eq(doc.blocks[is5].rect.y, doc.blocks[is6].rect.y, 0.1)
+
+    // flex-direction: column; flex-wrap: balance -> 4x50px items in 170px height balance into [2, 2] columns
+    let .Some(icb0) = find_block_idx_by_element_id(doc, "cb0") else { assert false; return }
+    let .Some(icb1) = find_block_idx_by_element_id(doc, "cb1") else { assert false; return }
+    let .Some(icb2) = find_block_idx_by_element_id(doc, "cb2") else { assert false; return }
+    let .Some(icb3) = find_block_idx_by_element_id(doc, "cb3") else { assert false; return }
+    assert approx_eq(doc.blocks[icb0].rect.x, doc.blocks[icb1].rect.x, 0.1)
+    assert approx_eq(doc.blocks[icb2].rect.x, doc.blocks[icb3].rect.x, 0.1)
+    assert doc.blocks[icb2].rect.x > doc.blocks[icb0].rect.x + 40.0
+}
+
+test "CSS contain supports size, inline-size, layout, paint, content, and strict" {
+    let markup = """
+        <html><head><style>
+            #c-size { contain: size; width: max-content; padding: 10px; }
+            #c-inline { contain: inline-size; width: max-content; padding: 10px; }
+            #c-layout { contain: layout; margin-left: 50px; margin-top: 20px; width: 300px; }
+            #c-paint { contain: paint; width: 200px; height: 80px; }
+            #c-strict { contain: strict; padding: 8px; width: max-content; }
+            #c-content { contain: content; width: 200px; }
+        </style></head><body style="margin: 0;">
+            <div id="c-size"><p style="margin: 0;">Content ignored for size containment</p></div>
+            <div id="c-inline"><p style="margin: 0;">Inline width ignored, height preserved</p></div>
+            <div id="c-layout">
+                <div style="float: left; width: 60px; height: 90px;"></div>
+                <div id="fixed-in-layout" style="position: fixed; top: 12px; left: 15px; width: 40px; height: 20px;"></div>
+            </div>
+            <div id="c-paint">
+                <div id="fixed-in-paint" style="position: fixed; top: 5px; left: 10px; width: 30px; height: 15px;"></div>
+            </div>
+            <div id="c-strict"><p style="margin: 0;">Strict containment collapses auto size</p></div>
+            <div id="c-content"><p style="margin: 0;">Content containment preserves height</p></div>
+        </body></html>
+        """
+    let doc = layout_html(markup, "https://example.org/contain.html", 800.0)?
+
+    // contain: size collapses both intrinsic width and auto height to padding (20x20)
+    let .Some(i_sz) = find_block_idx_by_element_id(doc, "c-size") else { assert false; return }
+    assert approx_eq(doc.blocks[i_sz].rect.width, 20.0, 0.1)
+    assert approx_eq(doc.blocks[i_sz].rect.height, 20.0, 0.1)
+
+    // contain: inline-size collapses intrinsic width to padding (20px) but preserves content height (> 20px)
+    let .Some(i_in) = find_block_idx_by_element_id(doc, "c-inline") else { assert false; return }
+    assert approx_eq(doc.blocks[i_in].rect.width, 20.0, 0.1)
+    assert doc.blocks[i_in].rect.height > 30.0
+
+    // contain: layout encloses its 90px float AND acts as containing block for position: fixed!
+    let .Some(i_ly) = find_block_idx_by_element_id(doc, "c-layout") else { assert false; return }
+    let .Some(i_fl) = find_block_idx_by_element_id(doc, "fixed-in-layout") else { assert false; return }
+    assert doc.blocks[i_ly].rect.height >= 90.0
+    assert approx_eq(doc.blocks[i_fl].rect.x, doc.blocks[i_ly].rect.x + 15.0, 0.1)
+    assert approx_eq(doc.blocks[i_fl].rect.y, doc.blocks[i_ly].rect.y + 12.0, 0.1)
+
+    // contain: paint sets overflow hidden and acts as containing block for position: fixed
+    let .Some(i_pt) = find_block_idx_by_element_id(doc, "c-paint") else { assert false; return }
+    let .Some(i_fp) = find_block_idx_by_element_id(doc, "fixed-in-paint") else { assert false; return }
+    assert doc.blocks[i_pt].style.overflow != .Visible
+    assert approx_eq(doc.blocks[i_fp].rect.x, doc.blocks[i_pt].rect.x + 10.0, 0.1)
+    assert approx_eq(doc.blocks[i_fp].rect.y, doc.blocks[i_pt].rect.y + 5.0, 0.1)
+
+    // contain: strict = size + layout + paint -> auto size collapses to padding (16x16) and overflow hidden
+    let .Some(i_st) = find_block_idx_by_element_id(doc, "c-strict") else { assert false; return }
+    assert approx_eq(doc.blocks[i_st].rect.width, 16.0, 0.1)
+    assert approx_eq(doc.blocks[i_st].rect.height, 16.0, 0.1)
+    assert doc.blocks[i_st].style.overflow != .Visible
+
+    // contain: content = layout + paint (NOT size) -> height still fits paragraph
+    let .Some(i_ct) = find_block_idx_by_element_id(doc, "c-content") else { assert false; return }
+    assert doc.blocks[i_ct].rect.height > 20.0
+    assert doc.blocks[i_ct].style.overflow != .Visible
+}
+
+
 
 
 

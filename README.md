@@ -7,7 +7,9 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 - **Zero capabilities & zero `unsafe`** — `caps: []`, pure Blood, using `html`, `css`, and `std.url` with zero FFI.
 - **Flat-Arena `DisplayDoc` Output** — lays out a parsed `html.Arena` and resolved `css.Tree` at any viewport width into a flat, deterministic `DisplayDoc` of positioned `BlockNode`s, wrapped `LineBox`es, `TextRun`s, `LinkHitBox`es, `InlineBgBox`es, `ImageMeta`, `FormControlMeta`, and `AnchorEntry` targets.
 - **Block & Inline Formatting Contexts (BFC / IFC)** — supports vertical margin collapsing, `box-sizing: border-box`, `min-*`/`max-*` constraints, multi-run line wrapping, inline code/badge backgrounds, bidi/RTL overrides, list markers, and calibrated `FontMetricsSpec` measurement (`measure_text_width`, `measure_text_range_width`, `measure_runs_range_width`).
-- **Flexbox & 2D CSS Grid** — supports `flex-direction`, `flex-wrap`, `flex-grow`/`shrink`/`basis`, `justify-content`, `align-items`/`self`/`content`, `gap`, `order`, plus 2D CSS Grid (`grid-template-columns`/`rows`, `repeat()`, `minmax()`, `fr`, `grid-template-areas`, `grid-auto-flow`, explicit/implicit track sizing, and spanning).
+- **Flexbox & 2D CSS Grid** — supports `flex-direction`, `flex-wrap` (`nowrap`, `wrap`, `wrap-reverse`, `balance`, `balance-reverse`), `flex-flow`, `flex-grow`/`shrink`/`basis`, `justify-content`, `align-items`/`self`/`content`, `gap`, `order`, plus 2D CSS Grid (`grid-template-columns`/`rows`, `repeat()`, `minmax()`, `fit-content()`, `fr`, `grid-template-areas`, `grid-auto-flow`, explicit/implicit track sizing, and spanning).
+- **Layout-Time CSS Math & Containment** — evaluates percentage-mixed `calc()`, `min()`, `max()`, `clamp()`, and `fit-content()` against containing-block dimensions across block, flex, and grid tracks, and supports CSS `contain` (`none`, `size`, `inline-size`, `layout`, `paint`, `content`, `strict`).
+- **Per-Node Layout Cache & Cumulative Pixel-Grid Rounding** — internal Taffy-style 9-slot per-node measurement cache eliminates exponential re-layout on deeply nested flex/grid/table trees, while opt-in `round_display_doc` / `round_display_doc_scaled` / `DisplayDoc.round_layout` snaps viewport coordinates via cumulative edge differences (`round(x + w) - round(x)`) to eliminate 1px subpixel seams and drift.
 - **Tables, Floats & Positioning** — supports `<table>`/`thead`/`tbody`/`tfoot`/`colspan`/`rowspan` with intrinsic column width distribution, `float: left|right` + `clear`, and `relative`/`absolute`/`fixed`/`sticky` positioning with containing-block resolution.
 - **Shadow DOM, Forms, Images & SVG** — traverses open Shadow DOM roots with `<slot>` projection and fallback content, resolves `<base href>` and relative URLs via `std.url.Url`, sizes replaced images/SVGs/canvas/form controls, and marks interactive blocks.
 - **Inspection & Query Helpers** — built-in `hit_test_link`, `anchor_rect`, `anchor_y`, `image_urls`, `find_matches`, `dump_text`, and `dump_json`.
@@ -93,8 +95,8 @@ let doc = layout.build_display_doc_with_metrics(dom, styles, url, 1024.0, metric
 
 | Category | Symbols |
 |---|---|
-| **Entry Points** | `build_display_doc`, `build_display_doc_with_metrics` |
-| **Document & Queries** | `DisplayDoc`, `DisplayDoc.image_urls`, `DisplayDoc.anchor_rect`, `DisplayDoc.anchor_y`, `DisplayDoc.hit_test_link`, `DisplayDoc.find_matches`, `DisplayDoc.dump_text`, `DisplayDoc.dump_json`, `FindMatch` |
+| **Entry Points** | `build_display_doc`, `build_display_doc_with_metrics`, `round_display_doc`, `round_display_doc_scaled` |
+| **Document & Queries** | `DisplayDoc`, `DisplayDoc.round_layout`, `DisplayDoc.image_urls`, `DisplayDoc.anchor_rect`, `DisplayDoc.anchor_y`, `DisplayDoc.hit_test_link`, `DisplayDoc.find_matches`, `DisplayDoc.dump_text`, `DisplayDoc.dump_json`, `FindMatch` |
 | **Layout Tree & Geometry** | `BlockId`, `BlockId.index`, `BlockNode`, `BlockKind`, `Rect`, `LineBox`, `TextRun`, `InlineLink`, `LinkSummary`, `LinkHitBox`, `InlineBgBox`, `AnchorEntry`, `ImageMeta`, `FormControlMeta` |
 | **Text Measurement** | `FontMetricsSpec`, `TextMeasureStyle`, `measure_text_width`, `measure_text_range_width`, `measure_runs_range_width` |
 
