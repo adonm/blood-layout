@@ -2983,6 +2983,508 @@ test "grid shorthand max-height flex rows and automatic minimum size clamping" {
     assert msi.offset_height == 50.0
 }
 
+test "flexbox abspos position-absolute-002 top margin collapse and wrap-reverse non-stretched alignment" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .relative { position: relative; }
+          .flexbox { display: flex; width: 100px; height: 100px; margin: 10px; }
+          .flexbox > * { flex: none; }
+          .flexbox > div { width: 20px; height: 20px; }
+          .align-items-center { align-items: center; }
+          .wrap-reverse { flex-wrap: wrap-reverse; }
+          .absolute { position: absolute; }
+        </style>
+        <div class="relative">
+          <div class="flexbox align-items-center">
+            <div id="c1"></div>
+            <div id="c2" class="absolute"></div>
+            <div id="c3"></div>
+          </div>
+        </div>
+        <div class="relative">
+          <div class="flexbox wrap-reverse">
+            <div id="w1" style="width: 90px"></div>
+            <div id="w2" class="absolute"></div>
+            <div id="w3"></div>
+            <div id="w4"></div>
+            <div id="w5" class="absolute" style="top: 5px; left: 5px"></div>
+          </div>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(c1) = dom.get_element_by_id("c1") else { assert false; return }
+    let .Some(c2) = dom.get_element_by_id("c2") else { assert false; return }
+    let .Some(c3) = dom.get_element_by_id("c3") else { assert false; return }
+    let .Some(w1) = dom.get_element_by_id("w1") else { assert false; return }
+    let .Some(w2) = dom.get_element_by_id("w2") else { assert false; return }
+    let .Some(w3) = dom.get_element_by_id("w3") else { assert false; return }
+    let .Some(w4) = dom.get_element_by_id("w4") else { assert false; return }
+    let .Some(w5) = dom.get_element_by_id("w5") else { assert false; return }
+
+    let .Some(mc1) = boxes[c1.index()] else { assert false; return }
+    let .Some(mc2) = boxes[c2.index()] else { assert false; return }
+    let .Some(mc3) = boxes[c3.index()] else { assert false; return }
+    let .Some(mw1) = boxes[w1.index()] else { assert false; return }
+    let .Some(mw2) = boxes[w2.index()] else { assert false; return }
+    let .Some(mw3) = boxes[w3.index()] else { assert false; return }
+    let .Some(mw4) = boxes[w4.index()] else { assert false; return }
+    let .Some(mw5) = boxes[w5.index()] else { assert false; return }
+
+    assert approx_eq(mc1.offset_left, 10.0, 0.5) && approx_eq(mc1.offset_top, 40.0, 0.5)
+    assert approx_eq(mc2.offset_left, 10.0, 0.5) && approx_eq(mc2.offset_top, 40.0, 0.5)
+    assert approx_eq(mc3.offset_left, 30.0, 0.5) && approx_eq(mc3.offset_top, 40.0, 0.5)
+    assert approx_eq(mw1.offset_left, 10.0, 0.5) && approx_eq(mw1.offset_top, 80.0, 0.5)
+    assert approx_eq(mw2.offset_left, 10.0, 0.5) && approx_eq(mw2.offset_top, 80.0, 0.5)
+    assert approx_eq(mw3.offset_left, 10.0, 0.5) && approx_eq(mw3.offset_top, 30.0, 0.5)
+    assert approx_eq(mw4.offset_left, 30.0, 0.5) && approx_eq(mw4.offset_top, 30.0, 0.5)
+    assert approx_eq(mw5.offset_left, 5.0, 0.5) && approx_eq(mw5.offset_top, 5.0, 0.5)
+}
+
+test "flexbox column wrap align-content stretch, vertical writing-mode, and rtl multiline align-self" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .col2 { width: 200px; height: 10px; display: flex; flex-direction: column; flex-wrap: wrap; position: relative; }
+          .a { width: 10px; height: 10px; flex: none; }
+          .b { width: auto; height: 10px; flex: none; }
+          .c { width: 40px; height: 10px; flex: none; }
+          .fixed { width: 30px; height: 5px; }
+          .vwr { display: flex; flex-wrap: wrap; position: relative; width: 70px; writing-mode: vertical-lr; }
+          .vwr > div { width: 20px; height: 10px; }
+          .vrl { display: flex; flex-wrap: wrap; position: relative; writing-mode: vertical-rl; width: 120px; height: 20px; }
+          .vrl > div { min-width: 20px; height: 10px; }
+          .rtlcol { position: relative; display: flex; direction: rtl; flex-flow: column wrap; width: 600px; height: 30px; align-content: flex-start; }
+        </style>
+        <div class="col2">
+          <div class="a"></div>
+          <div id="b2" class="b"><div class="fixed"></div></div>
+        </div>
+        <div class="col2">
+          <div class="a"></div>
+          <div id="b3" class="b"><div class="fixed"></div></div>
+          <div id="c3" class="c"></div>
+        </div>
+        <div class="vwr" style="align-content: flex-end"><div id="ve"></div></div>
+        <div class="vwr" style="align-content: center"><div id="vc"></div></div>
+        <div class="vrl">
+          <div id="vr1"></div>
+          <div id="vr2"></div>
+          <div id="vr3" style="height: 20px"></div>
+          <div id="vr4" style="height: 5px"></div>
+        </div>
+        <div class="rtlcol">
+          <div id="rs1" style="flex: 0 0 10px; width: 10px; align-self: flex-start"></div>
+          <div id="rs2" style="flex: 0 0 10px; width: 10px; align-self: center"></div>
+          <div id="rs3" style="flex: 0 0 10px; width: 30px; align-self: flex-end"></div>
+          <div id="rs4" style="flex: 0 0 10px; width: 10px; align-self: flex-start"></div>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(b2) = dom.get_element_by_id("b2") else { assert false; return }
+    let .Some(b3) = dom.get_element_by_id("b3") else { assert false; return }
+    let .Some(c3) = dom.get_element_by_id("c3") else { assert false; return }
+    let .Some(ve) = dom.get_element_by_id("ve") else { assert false; return }
+    let .Some(vc) = dom.get_element_by_id("vc") else { assert false; return }
+    let .Some(vr1) = dom.get_element_by_id("vr1") else { assert false; return }
+    let .Some(vr3) = dom.get_element_by_id("vr3") else { assert false; return }
+    let .Some(vr4) = dom.get_element_by_id("vr4") else { assert false; return }
+    let .Some(rs1) = dom.get_element_by_id("rs1") else { assert false; return }
+    let .Some(rs2) = dom.get_element_by_id("rs2") else { assert false; return }
+    let .Some(rs3) = dom.get_element_by_id("rs3") else { assert false; return }
+    let .Some(rs4) = dom.get_element_by_id("rs4") else { assert false; return }
+
+    let .Some(mb2) = boxes[b2.index()] else { assert false; return }
+    let .Some(mb3) = boxes[b3.index()] else { assert false; return }
+    let .Some(mc3) = boxes[c3.index()] else { assert false; return }
+    let .Some(mve) = boxes[ve.index()] else { assert false; return }
+    let .Some(mvc) = boxes[vc.index()] else { assert false; return }
+    let .Some(mvr1) = boxes[vr1.index()] else { assert false; return }
+    let .Some(mvr3) = boxes[vr3.index()] else { assert false; return }
+    let .Some(mvr4) = boxes[vr4.index()] else { assert false; return }
+    let .Some(mrs1) = boxes[rs1.index()] else { assert false; return }
+    let .Some(mrs2) = boxes[rs2.index()] else { assert false; return }
+    let .Some(mrs3) = boxes[rs3.index()] else { assert false; return }
+    let .Some(mrs4) = boxes[rs4.index()] else { assert false; return }
+
+    // 2 cols: 10 + 30 = 40, free 160 -> +80 each -> col1=90, col2=110 at x=90
+    assert approx_eq(mb2.offset_width, 110.0, 0.5) && approx_eq(mb2.offset_left, 90.0, 0.5)
+    // 3 cols: 10 + 30 + 40 = 80, free 120 -> +40 each -> col1=50, col2=70 at x=50, col3=80 at x=120
+    assert approx_eq(mb3.offset_width, 70.0, 0.5) && approx_eq(mb3.offset_left, 50.0, 0.5)
+    assert approx_eq(mc3.offset_left, 120.0, 0.5)
+    // vertical-lr single-line wrap align-content
+    assert approx_eq(mve.offset_left, 50.0, 0.5)
+    assert approx_eq(mvc.offset_left, 25.0, 0.5)
+    // vertical-rl 3 columns in 120px: 40px each from right to left (80, 40, 0)
+    assert approx_eq(mvr1.offset_left, 80.0, 0.5) && approx_eq(mvr1.offset_width, 40.0, 0.5)
+    assert approx_eq(mvr3.offset_left, 40.0, 0.5) && approx_eq(mvr3.offset_width, 40.0, 0.5)
+    assert approx_eq(mvr4.offset_left, 0.0, 0.5) && approx_eq(mvr4.offset_width, 40.0, 0.5)
+    // rtl column wrap align-self
+    assert approx_eq(mrs1.offset_left, 590.0, 0.5)
+    assert approx_eq(mrs2.offset_left, 580.0, 0.5)
+    assert approx_eq(mrs3.offset_left, 570.0, 0.5)
+    assert approx_eq(mrs4.offset_left, 560.0, 0.5)
+}
+
+test "flexbox align-content-wrap single-line vs multi-line stretch and logical start-end wrap-reverse" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .fh { width: 600px; height: 100px; display: flex; }
+          .fv { width: 100px; height: 600px; display: flex; flex-direction: column; }
+          .ih { width: 150px; margin: 10px; flex: none; }
+          .iv { height: 150px; margin: 10px; flex: none; }
+          .wr { display: flex; width: 75px; height: 150px; flex-wrap: wrap-reverse; position: relative; }
+          .wr > div { width: 50px; height: 50px; }
+        </style>
+        <div class="fh">
+          <div id="sh" class="ih"><div style="width: 100px; height: 150px"></div></div>
+        </div>
+        <div class="fh" style="flex-wrap: wrap">
+          <div id="mh" class="ih"><div style="width: 100px; height: 150px"></div></div>
+        </div>
+        <div class="fv">
+          <div id="sv" class="iv"><div style="width: 150px; height: 100px"></div></div>
+        </div>
+        <div class="fv" style="flex-wrap: wrap">
+          <div id="mv" class="iv"><div style="width: 150px; height: 100px"></div></div>
+        </div>
+        <div class="wr" style="align-content: start">
+          <div id="ws1"></div>
+          <div id="ws2"></div>
+        </div>
+        <div class="wr" style="align-content: end">
+          <div id="we1"></div>
+          <div id="we2"></div>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(sh) = dom.get_element_by_id("sh") else { assert false; return }
+    let .Some(mh) = dom.get_element_by_id("mh") else { assert false; return }
+    let .Some(sv) = dom.get_element_by_id("sv") else { assert false; return }
+    let .Some(mv) = dom.get_element_by_id("mv") else { assert false; return }
+    let .Some(ws1) = dom.get_element_by_id("ws1") else { assert false; return }
+    let .Some(ws2) = dom.get_element_by_id("ws2") else { assert false; return }
+    let .Some(we1) = dom.get_element_by_id("we1") else { assert false; return }
+    let .Some(we2) = dom.get_element_by_id("we2") else { assert false; return }
+
+    let .Some(msh) = boxes[sh.index()] else { assert false; return }
+    let .Some(mmh) = boxes[mh.index()] else { assert false; return }
+    let .Some(msv) = boxes[sv.index()] else { assert false; return }
+    let .Some(mmv) = boxes[mv.index()] else { assert false; return }
+    let .Some(mws1) = boxes[ws1.index()] else { assert false; return }
+    let .Some(mws2) = boxes[ws2.index()] else { assert false; return }
+    let .Some(mwe1) = boxes[we1.index()] else { assert false; return }
+    let .Some(mwe2) = boxes[we2.index()] else { assert false; return }
+
+    assert approx_eq(msh.offset_height, 80.0, 0.5)
+    assert approx_eq(mmh.offset_height, 150.0, 0.5)
+    assert approx_eq(msv.offset_width, 80.0, 0.5)
+    assert approx_eq(mmv.offset_width, 150.0, 0.5)
+    // align-content: start stays at top (0..100) under wrap-reverse: line 2 at y=0, line 1 at y=50
+    assert approx_eq(mws1.offset_top, 50.0, 0.5) && approx_eq(mws2.offset_top, 0.0, 0.5)
+    // align-content: end stays at bottom (50..150) under wrap-reverse: line 2 at y=50, line 1 at y=100
+    assert approx_eq(mwe1.offset_top, 100.0, 0.5) && approx_eq(mwe2.offset_top, 50.0, 0.5)
+}
+
+test "flexbox flex-basis content makes specified height indefinite for percentage children" {
+    let markup = """
+        <style>
+          .col { display: flex; flex-direction: column; }
+        </style>
+        <div class="col">
+          <div style="flex: 1 1 content; height: 100px; min-height: 0">
+            <div id="t1" style="height: 100%; width: 50px"></div>
+          </div>
+        </div>
+        <div class="col">
+          <div style="flex: 1 1 auto; height: 100px; min-height: 0">
+            <div id="t2" style="height: 100%; width: 50px"></div>
+          </div>
+        </div>
+        <div style="display: flex">
+          <div style="flex: 1 1 content; height: 100px; min-height: 0">
+            <div id="t3" style="height: 100%; width: 50px"></div>
+          </div>
+        </div>
+        <div class="col">
+          <div style="flex: 1 1 content; height: 200px; min-height: 0">
+            <div style="height: 50px; width: 50px"></div>
+            <div id="t4" style="height: 50%; width: 50px"></div>
+          </div>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(t1) = dom.get_element_by_id("t1") else { assert false; return }
+    let .Some(t2) = dom.get_element_by_id("t2") else { assert false; return }
+    let .Some(t3) = dom.get_element_by_id("t3") else { assert false; return }
+    let .Some(t4) = dom.get_element_by_id("t4") else { assert false; return }
+
+    let .Some(mt1) = boxes[t1.index()] else { assert false; return }
+    let .Some(mt2) = boxes[t2.index()] else { assert false; return }
+    let .Some(mt3) = boxes[t3.index()] else { assert false; return }
+    let .Some(mt4) = boxes[t4.index()] else { assert false; return }
+
+    assert approx_eq(mt1.offset_height, 0.0, 0.5)
+    assert approx_eq(mt2.offset_height, 100.0, 0.5)
+    assert approx_eq(mt3.offset_height, 100.0, 0.5)
+    assert approx_eq(mt4.offset_height, 0.0, 0.5)
+}
+
+test "flexbox column max-height wrap justify-content, auto margins, overflow-y min-height-auto, and inline-flex wrap width" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .jc7 { display: flex; flex-flow: column wrap; max-height: 200px; justify-content: center; align-content: start; position: relative; }
+          .am { display: flex; flex-flow: column-reverse wrap; height: 200px; width: 100px; position: relative; }
+          .mh { display: flex; flex-direction: column; height: 30px; }
+          .mh > div { border: 2px solid black; }
+          .mh > div > div { width: 40px; height: 80px; }
+          .yvis { overflow-y: visible; }
+          .yhid { overflow-y: hidden; }
+          .ifw { display: inline-flex; flex-direction: column; flex-wrap: wrap; align-content: flex-start; height: 35px; }
+          .ifw > div { flex: none; }
+        </style>
+        <div class="jc7">
+          <div style="width: 100px; height: 200px"></div>
+          <div id="jc7_b" style="width: 100px; height: 100px"></div>
+        </div>
+        <div class="am">
+          <div id="am_item" style="margin-bottom: auto"><div style="width: 50px; height: 50px"></div></div>
+        </div>
+        <div class="mh"><div id="mh_vis" class="yvis"><div></div></div></div>
+        <div class="mh"><div id="mh_hid" class="yhid"><div></div></div></div>
+        <div id="ifw" class="ifw">
+          <div style="width: 100px; height: 20px"></div>
+          <div style="width: 50px; height: 10px"></div>
+          <div style="width: 30px; height: 20px"></div>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(jc7_b) = dom.get_element_by_id("jc7_b") else { assert false; return }
+    let .Some(am_item) = dom.get_element_by_id("am_item") else { assert false; return }
+    let .Some(mh_vis) = dom.get_element_by_id("mh_vis") else { assert false; return }
+    let .Some(mh_hid) = dom.get_element_by_id("mh_hid") else { assert false; return }
+    let .Some(ifw) = dom.get_element_by_id("ifw") else { assert false; return }
+
+    let .Some(mjc) = boxes[jc7_b.index()] else { assert false; return }
+    let .Some(mam) = boxes[am_item.index()] else { assert false; return }
+    let .Some(mmv) = boxes[mh_vis.index()] else { assert false; return }
+    let .Some(mmh) = boxes[mh_hid.index()] else { assert false; return }
+    let .Some(mifw) = boxes[ifw.index()] else { assert false; return }
+
+    assert approx_eq(mjc.offset_top, 50.0, 0.5)
+    assert approx_eq(mam.offset_top, 0.0, 0.5)
+    assert approx_eq(mmv.offset_height, 84.0, 0.5)
+    assert approx_eq(mmh.offset_height, 30.0, 0.5)
+    assert approx_eq(mifw.offset_width, 130.0, 0.5)
+}
+
+test "flexbox percentages min-max-margins-top, contain strict, shrink min-width-0, and svg viewBox aspect ratio" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .pct-flex { display: flex; width: 50px; height: 50px; }
+          .rel-flex { display: flex; height: 200px; width: 100px; }
+          .rel-child { position: relative; top: 50%; height: 20px; }
+          .float-wrap { float: left; max-width: 300px; }
+          .shrink-row { display: flex; }
+          .shrink-row > div { min-width: 0; }
+          .big { width: 300px; height: 10px; }
+          .svg-box { display: flex; width: 600px; }
+          .svg-box > svg { flex: 1; }
+        </style>
+        <div class="pct-flex">
+          <div id="pmin" style="width: 10px; min-width: 50%"></div>
+        </div>
+        <div class="rel-flex">
+          <div style="position: relative"><div id="rtop" class="rel-child"></div></div>
+        </div>
+        <div style="display: inline-flex" id="cs_box">
+          <div id="cs_item" style="contain: strict">Row</div>
+        </div>
+        <div class="float-wrap">
+          <div class="shrink-row">
+            <div id="sb1" style="max-width: 100px"><div class="big"></div></div>
+            <div id="sb2"><div class="big"></div></div>
+          </div>
+        </div>
+        <div class="svg-box">
+          <svg id="svg_ar" viewBox="0 0 200 100"><rect x="0" y="0" width="200" height="100"></rect></svg>
+        </div>
+        <div style="display: flex; width: 300px">
+          <svg id="svg_mh" style="max-height: 45px"></svg>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(pmin) = dom.get_element_by_id("pmin") else { assert false; return }
+    let .Some(rtop) = dom.get_element_by_id("rtop") else { assert false; return }
+    let .Some(cs_item) = dom.get_element_by_id("cs_item") else { assert false; return }
+    let .Some(sb1) = dom.get_element_by_id("sb1") else { assert false; return }
+    let .Some(sb2) = dom.get_element_by_id("sb2") else { assert false; return }
+    let .Some(svg_ar) = dom.get_element_by_id("svg_ar") else { assert false; return }
+    let .Some(svg_mh) = dom.get_element_by_id("svg_mh") else { assert false; return }
+
+    let .Some(mpmin) = boxes[pmin.index()] else { assert false; return }
+    let .Some(mrtop) = boxes[rtop.index()] else { assert false; return }
+    let .Some(mcs) = boxes[cs_item.index()] else { assert false; return }
+    let .Some(msb1) = boxes[sb1.index()] else { assert false; return }
+    let .Some(msb2) = boxes[sb2.index()] else { assert false; return }
+    let .Some(msvg_ar) = boxes[svg_ar.index()] else { assert false; return }
+    let .Some(msvg_mh) = boxes[svg_mh.index()] else { assert false; return }
+
+    assert approx_eq(mpmin.offset_width, 25.0, 0.5)
+    assert approx_eq(mrtop.offset_top, 100.0, 0.5)
+    assert approx_eq(mcs.offset_width, 0.0, 0.5)
+    assert approx_eq(msb1.offset_width, 100.0, 0.5)
+    assert approx_eq(msb2.offset_width, 200.0, 0.5)
+    assert approx_eq(msvg_ar.offset_width, 600.0, 0.5) && approx_eq(msvg_ar.offset_height, 300.0, 0.5)
+    assert approx_eq(msvg_mh.offset_height, 45.0, 0.5)
+}
+
+test "flexbox compute_element_boxes scrollWidth and scrollHeight with padding and reversed overflow" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .fb { display: flex; overflow: auto; width: 50px; height: 50px; position: relative; }
+          .fb > div { width: 100%; height: 100px; flex: none; }
+          .vp { padding-top: 5px; padding-bottom: 10px; }
+          .sc { width: 100px; height: 100px; overflow: scroll; border: 3px solid black; display: inline-flex; padding: 10px; gap: 10px; align-items: start; }
+          .sc > div { min-width: 110px; min-height: 110px; }
+        </style>
+        <div id="ov_end" class="fb" style="align-items: flex-end"><div></div></div>
+        <div id="ov_ctr_pad" class="fb vp" style="align-items: center"><div></div></div>
+        <div id="ov_pad" class="fb vp"><div></div></div>
+        <div id="ov_wr" class="fb" style="flex-wrap: wrap-reverse"><div></div><div></div></div>
+        <div id="ov_wr_pad" class="fb vp" style="flex-wrap: wrap-reverse"><div></div><div></div></div>
+        <div id="sc_row" class="sc" style="flex-direction: row"><div>1</div><div>2</div><div>3</div></div>
+        <div id="sc_rev" class="sc" style="flex-direction: row-reverse"><div>1</div><div>2</div><div>3</div></div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(ov_end) = dom.get_element_by_id("ov_end") else { assert false; return }
+    let .Some(ov_ctr_pad) = dom.get_element_by_id("ov_ctr_pad") else { assert false; return }
+    let .Some(ov_pad) = dom.get_element_by_id("ov_pad") else { assert false; return }
+    let .Some(ov_wr) = dom.get_element_by_id("ov_wr") else { assert false; return }
+    let .Some(ov_wr_pad) = dom.get_element_by_id("ov_wr_pad") else { assert false; return }
+    let .Some(sc_row) = dom.get_element_by_id("sc_row") else { assert false; return }
+    let .Some(sc_rev) = dom.get_element_by_id("sc_rev") else { assert false; return }
+
+    let .Some(me) = boxes[ov_end.index()] else { assert false; return }
+    let .Some(mcp) = boxes[ov_ctr_pad.index()] else { assert false; return }
+    let .Some(mp) = boxes[ov_pad.index()] else { assert false; return }
+    let .Some(mwr) = boxes[ov_wr.index()] else { assert false; return }
+    let .Some(mwrp) = boxes[ov_wr_pad.index()] else { assert false; return }
+    let .Some(msr) = boxes[sc_row.index()] else { assert false; return }
+    let .Some(msrev) = boxes[sc_rev.index()] else { assert false; return }
+
+    assert approx_eq(me.scroll_height, 50.0, 0.5)
+    assert approx_eq(mcp.scroll_height, 90.0, 0.5)
+    assert approx_eq(mp.scroll_height, 115.0, 0.5)
+    assert approx_eq(mwr.scroll_height, 200.0, 0.5)
+    assert approx_eq(mwrp.scroll_height, 215.0, 0.5)
+    assert approx_eq(msr.scroll_width, 370.0, 0.5) && approx_eq(msr.scroll_height, 130.0, 0.5)
+    assert approx_eq(msrev.scroll_width, 370.0, 0.5) && approx_eq(msrev.scroll_height, 130.0, 0.5)
+}
+
+test "grid stretched item definite pct-height relayout, vertical writing-mode lr-rl, and indefinite fr intrinsic sizing" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .g-dyn { display: grid; }
+          .rf { position: relative; display: flex; }
+          .abs { position: absolute; border: 1px solid black; }
+          .g-vlr { display: inline-grid; grid-template-rows: auto auto; grid-template-columns: auto auto; writing-mode: vertical-lr; }
+          .g-vrl { display: grid; grid-template-rows: auto auto; grid-template-columns: auto auto; width: 200px; position: relative; writing-mode: vertical-rl; align-content: start; }
+          .gi { width: 20px; height: 40px; }
+          .r1c1 { grid-row: 1; grid-column: 1; }
+          .r1c2 { grid-row: 1; grid-column: 2; }
+          .r2c1 { grid-row: 2; grid-column: 1; }
+          .r2c2 { grid-row: 2; grid-column: 2; }
+          .g-fr0 { display: inline-grid; grid-template-columns: minmax(0, 0fr); }
+          .g-frhalf { display: inline-grid; grid-template-columns: minmax(0, 0.5fr); }
+        </style>
+        <div class="g-dyn">
+          <div id="rf_box" class="rf">
+            <div class="abs">Test</div>
+            <div style="height: 20px"></div>
+            <div id="rf_pct" style="height: 50%"></div>
+          </div>
+        </div>
+        <div id="vlr" class="g-vlr">
+          <div class="gi r1c1" style="margin-top: 20px"></div>
+          <div class="gi r1c2" style="margin-bottom: 20px"></div>
+          <div class="gi r2c1"></div>
+          <div class="gi r2c2"></div>
+        </div>
+        <div id="vrl" class="g-vrl">
+          <div id="vrl1" class="gi r1c1" style="margin-top: 20px"></div>
+          <div id="vrl2" class="gi r1c2"></div>
+          <div id="vrl3" class="gi r2c1"></div>
+          <div id="vrl4" class="gi r2c2" style="margin-bottom: 20px"></div>
+        </div>
+        <div id="gfr0" class="g-fr0"><div style="width: 50px; height: 10px"></div></div>
+        <div id="gfrh" class="g-frhalf"><div style="width: 50px; height: 10px"></div></div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+
+    let .Some(rf_box) = dom.get_element_by_id("rf_box") else { assert false; return }
+    let .Some(rf_pct) = dom.get_element_by_id("rf_pct") else { assert false; return }
+    let .Some(vlr) = dom.get_element_by_id("vlr") else { assert false; return }
+    let .Some(vrl) = dom.get_element_by_id("vrl") else { assert false; return }
+    let .Some(vrl1) = dom.get_element_by_id("vrl1") else { assert false; return }
+    let .Some(vrl2) = dom.get_element_by_id("vrl2") else { assert false; return }
+    let .Some(vrl3) = dom.get_element_by_id("vrl3") else { assert false; return }
+    let .Some(vrl4) = dom.get_element_by_id("vrl4") else { assert false; return }
+    let .Some(gfr0) = dom.get_element_by_id("gfr0") else { assert false; return }
+    let .Some(gfrh) = dom.get_element_by_id("gfrh") else { assert false; return }
+
+    let .Some(mrfb) = boxes[rf_box.index()] else { assert false; return }
+    let .Some(mrfp) = boxes[rf_pct.index()] else { assert false; return }
+    let .Some(mvlr) = boxes[vlr.index()] else { assert false; return }
+    let .Some(mvrl) = boxes[vrl.index()] else { assert false; return }
+    let .Some(mv1) = boxes[vrl1.index()] else { assert false; return }
+    let .Some(mv2) = boxes[vrl2.index()] else { assert false; return }
+    let .Some(mv3) = boxes[vrl3.index()] else { assert false; return }
+    let .Some(mv4) = boxes[vrl4.index()] else { assert false; return }
+    let .Some(mfr0) = boxes[gfr0.index()] else { assert false; return }
+    let .Some(mfrh) = boxes[gfrh.index()] else { assert false; return }
+
+    assert approx_eq(mrfb.offset_height, 20.0, 0.5)
+    assert approx_eq(mrfp.offset_height, 10.0, 0.5)
+    assert approx_eq(mvlr.offset_width, 40.0, 0.5) && approx_eq(mvlr.offset_height, 120.0, 0.5)
+    assert approx_eq(mvrl.offset_width, 200.0, 0.5) && approx_eq(mvrl.offset_height, 120.0, 0.5)
+    assert approx_eq(mv1.offset_left, 180.0, 0.5) && approx_eq(mv1.offset_top, 20.0, 0.5)
+    assert approx_eq(mv2.offset_left, 180.0, 0.5) && approx_eq(mv2.offset_top, 60.0, 0.5)
+    assert approx_eq(mv3.offset_left, 160.0, 0.5) && approx_eq(mv3.offset_top, 0.0, 0.5)
+    assert approx_eq(mv4.offset_left, 160.0, 0.5) && approx_eq(mv4.offset_top, 60.0, 0.5)
+    assert approx_eq(mfr0.offset_width, 0.0, 0.5)
+    assert approx_eq(mfrh.offset_width, 25.0, 0.5)
+}
+
+
 
 
 
