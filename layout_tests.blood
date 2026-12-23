@@ -3484,9 +3484,45 @@ test "grid stretched item definite pct-height relayout, vertical writing-mode lr
     assert approx_eq(mfrh.offset_width, 25.0, 0.5)
 }
 
-
-
-
-
-
+test "wrapping column flex items clamp auto cross width to fit-content(available)" {
+    let markup = """
+        <html><body>
+            <div style="display: flex; flex-direction: column; flex-wrap: wrap; width: 50px; height: 100px;">
+                <div id="a" style="height: 100px;">
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                </div>
+                <div id="b" style="height: 100px;">
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                    <div style="width: 25px; display: inline-block;"></div>
+                </div>
+            </div>
+            <div style="display: flex; flex-direction: column; flex-wrap: wrap; width: 125px; height: 100px;">
+                <div id="c" style="height: 100px; margin-right: 25px;">
+                    <div style="width: 50px; display: inline-block;"></div>
+                    <div style="width: 50px; display: inline-block;"></div>
+                    <div style="width: 50px; display: inline-block;"></div>
+                </div>
+            </div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(ea) = dom.get_element_by_id("a") else { assert false; return }
+    let .Some(eb) = dom.get_element_by_id("b") else { assert false; return }
+    let .Some(ec) = dom.get_element_by_id("c") else { assert false; return }
+    let .Some(ma) = boxes[ea.index()] else { assert false; return }
+    let .Some(mb) = boxes[eb.index()] else { assert false; return }
+    let .Some(mc) = boxes[ec.index()] else { assert false; return }
+    assert approx_eq(ma.offset_width, 50.0, 0.5)
+    assert approx_eq(mb.offset_left, 50.0, 0.5) && approx_eq(mb.offset_width, 50.0, 0.5)
+    assert approx_eq(mc.offset_width, 100.0, 0.5)
+}
 

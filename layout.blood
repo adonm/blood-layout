@@ -8983,8 +8983,19 @@ priv fn solve_flex_column(
                 .Some(style_h_extras(cst))
             } else {
                 let iw = measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache)
-                let cand = f32_max(iw.max_w - child_ml - child_mr, style_h_extras(cst))
-                let nat = if cand > 0.0 { cand } else { f32_max(measure_natural_width(blocks, extras, cid, inner_w, metrics, mut cache) - child_ml - child_mr, style_h_extras(cst)) }
+                let min_c = f32_max(iw.min_w - child_ml - child_mr, style_h_extras(cst))
+                let max_c = f32_max(iw.max_w - child_ml - child_mr, style_h_extras(cst))
+                let avail_w = f32_max(inner_w - child_ml - child_mr, 0.0)
+                let cand = if max_c > 0.0 && inner_w > 0.0 {
+                    f32_min(max_c, f32_max(min_c, avail_w))
+                } else {
+                    max_c
+                }
+                let nat = if cand > 0.0 {
+                    cand
+                } else {
+                    f32_max(measure_natural_width(blocks, extras, cid, inner_w, metrics, mut cache) - child_ml - child_mr, style_h_extras(cst))
+                }
                 let sw = nat
                 if cst.max_width is .Some(mw) && mw >= 0.0 { sw = f32_min(sw, resolve_box_width(ctag, cst, mw)) }
                 if cst.min_width is .Some(mnw) && mnw > 0.0 { sw = f32_max(sw, resolve_box_width(ctag, cst, mnw)) }
