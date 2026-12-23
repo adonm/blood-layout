@@ -3,16 +3,16 @@
 /// containment, and CSSOM `ElementBoxMetrics`. Zero `unsafe`, zero FFI, `caps: []`.
 Package {
     name: "layout"
-    version: "0.5.0"
+    version: "0.5.1"
     caps: []
     deps: [
         Dep {
             name: "html"
-            source: .Git { url: "https://github.com/adonm/blood-html.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/adonm/blood-html.git", tag: "v0.3.0" }
         }
         Dep {
             name: "css"
-            source: .Git { url: "https://github.com/adonm/blood-css.git", tag: "v0.2.1" }
+            source: .Git { url: "https://github.com/adonm/blood-css.git", tag: "v0.3.0" }
         }
     ]
 }
