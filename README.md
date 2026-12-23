@@ -39,7 +39,7 @@ Package {
             name: "css"
             source: .Git {
                 url: "https://github.com/adonm/blood-css.git"
-                tag: "v0.2.0"
+                tag: "v0.1.0"
             }
         }
         Dep {
