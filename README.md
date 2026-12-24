@@ -1,3 +1,9 @@
+> **Moved to [`adonm/blood-web`](https://github.com/adonm/blood-web):** This package is now maintained inside the unified 10-package `blood-web` workspace at `pkg/layout`.
+>
+> ```sh
+> blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/layout
+> ```
+
 # blood-layout (`layout`)
 
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zero FFI) CSS **Box / Block / Inline IFC / Flexbox / CSS Grid / Table / Float / Positioned** flat-arena layout engine (`namespace layout`) built on [`adonm/blood-html`](https://github.com/adonm/blood-html) and [`adonm/blood-css`](https://github.com/adonm/blood-css).
