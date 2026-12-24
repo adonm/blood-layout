@@ -675,7 +675,17 @@ priv struct LayoutExtra {
     display_inline_explicit: bool = false
     border_collapse: bool = false
     has_author_border: bool = false
-    has_author_margin: bool = false
+    author_margin_mask: u8 = 0
+    has_author_padding: bool = false
+    border_spacing_h: Option<f32> = .None
+    border_spacing_v: Option<f32> = .None
+    line_height_px: Option<f32> = .None
+    invalid_flex_shorthand: bool = false
+    flex_basis_is_zero_pct: bool = false
+    caption_side_bottom: bool = false
+    line_clamp: u32 = 0
+    column_count: u32 = 0
+    column_span_all: bool = false
     row_gap: Option<f32> = .None
     col_gap: Option<f32> = .None
     row_gap_pct: Option<f32> = .None
@@ -884,6 +894,10 @@ priv struct LayoutExtras {
     viewport_width: f32 = 800.0
     viewport_height: f32 = 600.0
     root_font: f32 = 16.0
+    is_quirks_mode: bool = false
+    keep_all_elements: bool = false
+    has_any_line_height_px: bool = false
+    line_height_px_by_dom: Vec<f32> = []
 }
 
 priv fn get_pseudo_box(extras: LayoutExtras, dom_id: html.NodeId, is_before: bool) -> PseudoBoxSpec {
@@ -903,8 +917,48 @@ priv fn get_pseudo_box(extras: LayoutExtras, dom_id: html.NodeId, is_before: boo
 }
 
 priv fn apply_logical_override(extras: LayoutExtras, dom_id: html.NodeId, mut st: css.ComputedStyle) {
-    if extras.logical_pool.is_empty() { return }
     let idx = dom_id.index()
+    if !extras.pool.is_empty() && idx < extras.by_dom.len() {
+        let eslot = extras.by_dom[idx]
+        if eslot > 0 {
+            let ex = extras.pool[(eslot - 1).to_u64()]
+            if ex.invalid_flex_shorthand {
+                st.flex_grow = 0.0
+                st.flex_shrink = 1.0
+                st.flex_basis = .None
+                st.flex_basis_percent = .None
+                st.flex_basis_mode = .Auto
+            } else if ex.flex_basis_is_zero_pct && st.flex_basis_mode == .Length && st.flex_basis == .Some(0.0) {
+                st.flex_basis = .None
+                st.flex_basis_percent = .Some(0.0)
+                st.flex_basis_mode = .Percent
+            }
+        }
+    }
+    if extras.has_any_inline_style && idx < extras.hints_by_dom.len() {
+        let hslot = extras.hints_by_dom[idx]
+        if hslot > 0 {
+            let h = extras.hints_pool[(hslot - 1).to_u64()]
+            if h.invalid_flex_shorthand {
+                st.flex_grow = 0.0
+                st.flex_shrink = 1.0
+                st.flex_basis = .None
+                st.flex_basis_percent = .None
+                st.flex_basis_mode = .Auto
+            } else if h.flex_basis_is_zero_pct && st.flex_basis_mode == .Length && st.flex_basis == .Some(0.0) {
+                st.flex_basis = .None
+                st.flex_basis_percent = .Some(0.0)
+                st.flex_basis_mode = .Percent
+            }
+        }
+    }
+    if extras.has_any_line_height_px && idx < extras.line_height_px_by_dom.len() {
+        let lh_px = extras.line_height_px_by_dom[idx]
+        if lh_px >= 0.0 && st.font_size > 0.0 {
+            st.line_height = lh_px / st.font_size
+        }
+    }
+    if extras.logical_pool.is_empty() { return }
     if idx >= extras.logical_by_dom.len() { return }
     let slot = extras.logical_by_dom[idx]
     if slot == 0 { return }
@@ -1373,12 +1427,18 @@ priv fn body_may_have_extra_prop(body: str, track_table_reset: bool, track_sizin
             }
         } else if lc0 == 'c' {
             if eq_slice_lower(bs, ps, pe, "column-gap")
+                || eq_slice_lower(bs, ps, pe, "columns")
+                || eq_slice_lower(bs, ps, pe, "column-count")
+                || eq_slice_lower(bs, ps, pe, "column-span")
+                || eq_slice_lower(bs, ps, pe, "caption-side")
                 || eq_slice_lower(bs, ps, pe, "contain")
                 || eq_slice_lower(bs, ps, pe, "clip")
                 || eq_slice_lower(bs, ps, pe, "clip-path")
             {
                 return true
             }
+        } else if lc0 == '-' {
+            if eq_slice_lower(bs, ps, pe, "-webkit-line-clamp") { return true }
         } else if lc0 == 'm' {
             if starts_slice_lower(bs, ps, pe, "margin") { return true }
             if starts_slice_lower(bs, ps, pe, "min-") || starts_slice_lower(bs, ps, pe, "max-") {
@@ -1389,7 +1449,7 @@ priv fn body_may_have_extra_prop(body: str, track_table_reset: bool, track_sizin
             }
         } else if lc0 == 'p' {
             if starts_slice_lower(bs, ps, pe, "padding") {
-                if track_sizing_math { return true }
+                if track_table_reset || track_sizing_math { return true }
                 for k in vs..ve {
                     if bs[k] == '%' || bs[k] == '(' { return true }
                 }
@@ -1405,7 +1465,19 @@ priv fn body_may_have_extra_prop(body: str, track_table_reset: bool, track_sizin
                     for k in vs..ve { if bs[k] == 'b' || bs[k] == 'B' { return true } }
                 }
                 if eq_slice_lower(bs, ps, pe, "flex") {
-                    for k in vs..ve { if bs[k] == 'c' || bs[k] == 'C' { return true } }
+                    let has_alpha = false
+                    let needs_check = for k in vs..ve {
+                        let ch = bs[k]
+                        if ch == 'c' || ch == 'C' || ch == '%' || ch == 'a' || ch == 'A' {
+                            break true
+                        }
+                        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+                            has_alpha = true
+                        }
+                    } else {
+                        false
+                    }
+                    if needs_check || !has_alpha { return true }
                 }
             }
         } else if lc0 == 'a' {
@@ -1429,8 +1501,11 @@ priv fn body_may_have_extra_prop(body: str, track_table_reset: bool, track_sizin
             if eq_slice_lower(bs, ps, pe, "left") {
                 for k in vs..ve { if bs[k] == '%' { return true } }
             }
+            if eq_slice_lower(bs, ps, pe, "line-height") || eq_slice_lower(bs, ps, pe, "line-clamp") {
+                return true
+            }
         } else if lc0 == 'b' {
-            if eq_slice_lower(bs, ps, pe, "border-collapse") { return true }
+            if eq_slice_lower(bs, ps, pe, "border-collapse") || eq_slice_lower(bs, ps, pe, "border-spacing") { return true }
             if track_table_reset && starts_slice_lower(bs, ps, pe, "border") { return true }
             if eq_slice_lower(bs, ps, pe, "bottom") {
                 for k in vs..ve { if bs[k] == '%' { return true } }
@@ -1901,6 +1976,14 @@ priv fn is_extra_layout_prop(
         || prop == "grid-column-gap"
         || prop == "grid-gap"
         || prop == "border-collapse"
+        || prop == "border-spacing"
+        || prop == "caption-side"
+        || prop == "line-clamp"
+        || prop == "-webkit-line-clamp"
+        || prop == "columns"
+        || prop == "column-count"
+        || prop == "column-span"
+        || prop == "line-height"
         || prop == "contain"
     {
         return true
@@ -1927,7 +2010,7 @@ priv fn is_extra_layout_prop(
         return true
     }
     if prop == "flex" {
-        return val_lower.contains("content")
+        return val_lower.contains("content") || is_invalid_flex_shorthand_val(val_lower) || is_flex_zero_pct_shorthand(val_lower)
     }
     if prop == "top" || prop == "bottom" || prop == "left" || prop == "right" {
         return val_lower.ends_with("%")
@@ -1962,7 +2045,7 @@ priv fn is_extra_layout_prop(
         || prop == "padding-inline" || prop == "padding-inline-start" || prop == "padding-inline-end"
         || prop == "padding-block" || prop == "padding-block-start" || prop == "padding-block-end"
     {
-        if track_sizing_math || val_lower.contains("%")
+        if track_table_reset || track_sizing_math || val_lower.contains("%")
             || val_lower.contains("calc(") || val_lower.contains("min(")
             || val_lower.contains("max(") || val_lower.contains("clamp(")
         {
@@ -1987,6 +2070,36 @@ priv fn is_extra_layout_prop(
         || prop == "border-top-width" || prop == "border-right-width" || prop == "border-bottom-width" || prop == "border-left-width")
     {
         return true
+    }
+    false
+}
+
+priv fn is_bare_nonneg_number(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    if (try std.num.parse_f64(tok)).ok() is .Some(v) {
+        return v >= 0.0
+    }
+    false
+}
+
+priv fn is_flex_zero_pct_shorthand(val_lower: str) -> bool {
+    let toks = split_ws_balanced(val_lower)
+    if toks.len() == 1 {
+        return is_bare_nonneg_number(toks[0])
+    }
+    if toks.len() == 2 {
+        return is_bare_nonneg_number(toks[0]) && is_bare_nonneg_number(toks[1])
+    }
+    false
+}
+
+priv fn is_invalid_flex_shorthand_val(val_lower: str) -> bool {
+    let toks = split_ws_balanced(val_lower)
+    if toks.len() == 3 {
+        // CSS Flexbox §7.1: `flex: <flex-grow> <flex-shrink>? || <flex-basis>` requires grow and shrink to be adjacent.
+        if is_bare_nonneg_number(toks[0]) && is_bare_nonneg_number(toks[2]) && !is_bare_nonneg_number(toks[1]) {
+            return true
+        }
     }
     false
 }
@@ -2111,6 +2224,57 @@ priv fn apply_extra_decl(
     } else if prop == "border-collapse" {
         if lw == "collapse" { ex.border_collapse = true }
         else if lw == "separate" { ex.border_collapse = false }
+    } else if prop == "border-spacing" {
+        let toks = split_ws_balanced(trimmed)
+        if toks.len() == 1 {
+            if parse_extra_length(toks[0], em_font, root_font) is .Some(px) && px >= 0.0 {
+                ex.border_spacing_h = .Some(px)
+                ex.border_spacing_v = .Some(px)
+            }
+        } else if toks.len() >= 2 {
+            if parse_extra_length(toks[0], em_font, root_font) is .Some(px0) && px0 >= 0.0 {
+                ex.border_spacing_h = .Some(px0)
+            }
+            if parse_extra_length(toks[1], em_font, root_font) is .Some(px1) && px1 >= 0.0 {
+                ex.border_spacing_v = .Some(px1)
+            }
+        }
+    } else if prop == "caption-side" {
+        ex.caption_side_bottom = lw == "bottom" || lw == "block-end"
+    } else if prop == "line-clamp" || prop == "-webkit-line-clamp" {
+        let toks = split_ws_balanced(lw)
+        if !toks.is_empty() {
+            if toks[0] == "none" {
+                ex.line_clamp = 0
+            } else if (try std.num.parse_u64(toks[0])).ok() is .Some(v) && v > 0 {
+                ex.line_clamp = v.to_u32()
+            }
+        }
+    } else if prop == "columns" || prop == "column-count" {
+        let toks = split_ws_balanced(lw)
+        for tk in toks {
+            if tk == "auto" {
+                ex.column_count = 0
+            } else if (try std.num.parse_u64(tk)).ok() is .Some(v) && v > 0 {
+                ex.column_count = v.to_u32()
+            }
+        }
+    } else if prop == "column-span" {
+        ex.column_span_all = lw == "all"
+    } else if prop == "line-height" {
+        if lw == "normal" {
+            ex.line_height_px = .None
+        } else if parse_extra_length(trimmed, em_font, root_font) is .Some(px) && px >= 0.0 {
+            if px < em_font {
+                ex.line_height_px = .Some(px)
+            } else {
+                ex.line_height_px = .None
+            }
+        } else if (try std.num.parse_f64(lw)).ok() is .Some(mult) && mult >= 0.0 && mult < 1.0 {
+            ex.line_height_px = .Some(mult.to_f32() * em_font)
+        } else {
+            ex.line_height_px = .None
+        }
     } else if prop == "border" || prop == "border-width"
         || prop == "border-top" || prop == "border-right" || prop == "border-bottom" || prop == "border-left"
         || prop == "border-top-width" || prop == "border-right-width" || prop == "border-bottom-width" || prop == "border-left-width"
@@ -2380,6 +2544,8 @@ priv fn apply_extra_decl(
             false
         }
         ex.flex_basis_is_content = has_content
+        ex.invalid_flex_shorthand = is_invalid_flex_shorthand_val(lw)
+        ex.flex_basis_is_zero_pct = is_flex_zero_pct_shorthand(lw)
     } else if prop == "top" {
         ex.top_pct = parse_hint_pct(trimmed)
     } else if prop == "right" {
@@ -2472,6 +2638,7 @@ priv fn apply_extra_decl(
             ex.max_width_pct = .None
         }
     } else if prop == "padding" {
+        if is_table { ex.has_author_padding = true }
         let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
             let p0 = parse_hint_pct(toks[0])
@@ -2519,18 +2686,23 @@ priv fn apply_extra_decl(
             exs.raw_padding_left_math = opt_css_math(toks[3])
         }
     } else if prop == "padding-left" || prop == "padding-inline-start" {
+        if is_table { ex.has_author_padding = true }
         ex.padding_left_pct = parse_hint_pct(trimmed)
         exs.raw_padding_left_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "padding-right" || prop == "padding-inline-end" {
+        if is_table { ex.has_author_padding = true }
         ex.padding_right_pct = parse_hint_pct(trimmed)
         exs.raw_padding_right_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "padding-top" || prop == "padding-block-start" {
+        if is_table { ex.has_author_padding = true }
         ex.padding_top_pct = parse_hint_pct(trimmed)
         exs.raw_padding_top_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "padding-bottom" || prop == "padding-block-end" {
+        if is_table { ex.has_author_padding = true }
         ex.padding_bottom_pct = parse_hint_pct(trimmed)
         exs.raw_padding_bottom_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "padding-inline" {
+        if is_table { ex.has_author_padding = true }
         let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
             let p0 = parse_hint_pct(toks[0])
@@ -2546,6 +2718,7 @@ priv fn apply_extra_decl(
             exs.raw_padding_right_math = if is_css_math_expr(html.ascii_lower(toks[1])) { .Some(toks[1].clone()) } else { .None }
         }
     } else if prop == "padding-block" {
+        if is_table { ex.has_author_padding = true }
         let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
             let p0 = parse_hint_pct(toks[0])
@@ -2561,7 +2734,7 @@ priv fn apply_extra_decl(
             exs.raw_padding_bottom_math = if is_css_math_expr(html.ascii_lower(toks[1])) { .Some(toks[1].clone()) } else { .None }
         }
     } else if prop == "margin" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = 15 }
         let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
             let l0 = html.ascii_lower(toks[0])
@@ -2636,27 +2809,27 @@ priv fn apply_extra_decl(
             exs.raw_margin_left_math = if is_css_math_expr(l3) { .Some(toks[3].clone()) } else { .None }
         }
     } else if prop == "margin-left" || prop == "margin-inline-start" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = ex.author_margin_mask | 8 }
         ex.margin_left_auto = lw == "auto"
         ex.margin_left_pct = parse_hint_pct(trimmed)
         exs.raw_margin_left_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-right" || prop == "margin-inline-end" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = ex.author_margin_mask | 2 }
         ex.margin_right_auto = lw == "auto"
         ex.margin_right_pct = parse_hint_pct(trimmed)
         exs.raw_margin_right_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-top" || prop == "margin-block-start" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = ex.author_margin_mask | 1 }
         ex.margin_top_auto = lw == "auto"
         ex.margin_top_pct = parse_hint_pct(trimmed)
         exs.raw_margin_top_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-bottom" || prop == "margin-block-end" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = ex.author_margin_mask | 4 }
         ex.margin_bottom_auto = lw == "auto"
         ex.margin_bottom_pct = parse_hint_pct(trimmed)
         exs.raw_margin_bottom_math = if is_css_math_expr(lw) { .Some(trimmed.clone()) } else { .None }
     } else if prop == "margin-inline" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = ex.author_margin_mask | 10 }
         let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
             let l0 = html.ascii_lower(toks[0])
@@ -2674,7 +2847,7 @@ priv fn apply_extra_decl(
             exs.raw_margin_right_math = if is_css_math_expr(l1) { .Some(toks[1].clone()) } else { .None }
         }
     } else if prop == "margin-block" {
-        if is_table { ex.has_author_margin = true }
+        if is_table { ex.author_margin_mask = ex.author_margin_mask | 5 }
         let toks = split_ws_balanced(trimmed)
         if toks.len() == 1 {
             let l0 = html.ascii_lower(toks[0])
@@ -2714,6 +2887,7 @@ priv struct DocScanInfo {
     base_opt: Option<html.NodeId> = .None
     style_ids: Vec<html.NodeId> = []
     has_any_shadow_or_slot: bool = false
+    has_table: bool = false
     attr_nodes: Vec<u64> = []
 }
 
@@ -2748,6 +2922,8 @@ priv fn scan_doc_info(dom: html.Arena) -> DocScanInfo {
                         info.title_opt = .Some(id)
                     } else if tag == "style" || (el.is_html_namespace() && html.eq_ignore_ascii_case(tag, "style")) {
                         info.style_ids.push(id)
+                    } else if tag == "table" || html.eq_ignore_ascii_case(tag, "table") {
+                        info.has_table = true
                     }
                 }
                 if !el.attrs.is_empty() {
@@ -3111,14 +3287,20 @@ priv fn build_layout_extras(
     dom: html.Arena,
     styles: css.Tree,
     viewport_width: f32,
+    viewport_height: f32,
     html_opt: Option<html.NodeId>,
     body_opt: Option<html.NodeId>,
     style_nodes: Vec<html.NodeId>,
     track_body_margin: bool,
     scan_has_shadow: bool,
+    scan_has_table: bool,
     scan_attr_nodes: Vec<u64>,
 ) -> LayoutExtras {
     let dom_len = dom.nodes.len()
+    let is_quirks_mode = track_body_margin && match dom.doctype_name {
+        .Some(dn) => !html.eq_ignore_ascii_case(dn, "html")
+        .None => true
+    }
     let media = css.MediaContext { viewport_width, dark_mode: true }
     let root_font: f32 = match html_opt {
         .Some(hid) => styles.styles[hid.index()].font_size
@@ -3133,7 +3315,7 @@ priv fn build_layout_extras(
     }
 
     let raw_rules: Vec<RawCssRule> = []
-    let track_table_reset = false
+    let track_table_reset = track_body_margin && scan_has_table
     let track_display_all = false
     let track_flex_balance = false
     let track_sizing_math = false
@@ -3401,7 +3583,7 @@ priv fn build_layout_extras(
                     let node_non_default_wm = has_non_default_wm_or_dir && idx < styles.styles.len()
                         && (styles.styles[idx].direction == .Rtl || styles.styles[idx].writing_mode != .HorizontalTb)
                     let inline_maybe_logical = node_non_default_wm && (has_stylesheet_logical_prop || contains_logical_box_hint(raw_st))
-                    let inline_is_table = el.tag == "table"
+                    let inline_is_table = el.tag == "table" || el.tag == "td" || el.tag == "th"
                     let inline_has_math = raw_st.contains("(")
                     if inline_maybe_logical || body_may_have_extra_prop(raw_st, inline_is_table, inline_has_math) {
                         let decls = css.parse_declarations(raw_st)
@@ -3488,7 +3670,7 @@ priv fn build_layout_extras(
             let nst = styles.styles[key]
             let em_font = nst.font_size
             let is_table = match dom.nodes[key].kind {
-                .Element(el) => el.tag == "table"
+                .Element(el) => el.tag == "table" || el.tag == "td" || el.tag == "th"
                 _ => false
             }
             let ex = LayoutExtra {}
@@ -3619,6 +3801,34 @@ priv fn build_layout_extras(
         }
     }
 
+    let has_any_line_height_px = for ex_item in pool {
+        if ex_item.line_height_px.is_some() {
+            break true
+        }
+    } else {
+        false
+    }
+    let line_height_px_by_dom: Vec<f32> = []
+    if has_any_line_height_px {
+        line_height_px_by_dom.reserve(dom_len)
+        for _ in 0..dom_len { line_height_px_by_dom.push(-1.0) }
+        for ni in 0..dom_len {
+            let slot = if ni < by_dom.len() { by_dom[ni] } else { 0u32 }
+            if slot > 0 {
+                if pool[(slot - 1).to_u64()].line_height_px is .Some(lhp) {
+                    line_height_px_by_dom[ni] = lhp
+                    continue
+                }
+            }
+            if dom.nodes[ni].parent is .Some(pid) {
+                let pi = pid.index()
+                if pi < ni && line_height_px_by_dom[pi] >= 0.0 {
+                    line_height_px_by_dom[ni] = line_height_px_by_dom[pi]
+                }
+            }
+        }
+    }
+
     LayoutExtras {
         by_dom
         pool
@@ -3637,8 +3847,12 @@ priv fn build_layout_extras(
         has_any_shadow_or_slot
         body_author_margin_mask
         viewport_width
-        viewport_height: 600.0
+        viewport_height: if viewport_height > 0.0 { viewport_height } else { 600.0 }
         root_font
+        is_quirks_mode
+        keep_all_elements: track_body_margin
+        has_any_line_height_px
+        line_height_px_by_dom
     }
 }
 
@@ -3738,8 +3952,8 @@ priv fn build_display_doc_internal_ex(
     }
 
     let layout_extras = build_layout_extras(
-        dom, styles, viewport_width, scan.html_opt, scan.body_opt, scan.style_ids,
-        keep_all_elements, scan.has_any_shadow_or_slot, scan.attr_nodes,
+        dom, styles, viewport_width, viewport_height, scan.html_opt, scan.body_opt, scan.style_ids,
+        keep_all_elements, scan.has_any_shadow_or_slot, scan.has_table, scan.attr_nodes,
     )
     let b = BuilderState {
         base_url
@@ -3916,6 +4130,12 @@ priv fn build_display_doc_internal_ex(
     let cache = LayoutCache.new(blocks.len(), use_cache)
     let root_abs: Vec<DeferredPos> = []
     let root_fixed: Vec<DeferredPos> = []
+    let root_cb_h: Option<f32> = if extras.is_quirks_mode {
+        let vh = if viewport_height > 0.0 { viewport_height } else { 600.0 }
+        .Some(0.0 - vh)
+    } else {
+        .None
+    }
     let stack_res = solve_vertical_stack(
         mut blocks,
         dom,
@@ -3924,7 +4144,7 @@ priv fn build_display_doc_internal_ex(
         0.0,
         0.0,
         viewport_width,
-        .None,
+        root_cb_h,
         true,
         false,
         false,
@@ -3972,6 +4192,50 @@ priv fn build_display_doc_internal_ex(
             if had_zero_content_h {
                 let r = blocks[dp.bid.index()].rect
                 content_height = f32_max(content_height, r.y + r.height)
+            }
+        }
+    }
+
+    if !keep_all_elements {
+        // Reorder visual child lists once after layout so text/paint emission matches `row-reverse`/`column-reverse`.
+        for bi in 0..blocks.len() {
+            let bst = blocks[bi].style
+            if bst.display != .Flex || blocks[bi].tag == "table" || blocks[bi].tag == "__inline_row" { continue }
+            let bex = get_layout_extra(extras, blocks[bi].dom_id)
+            if is_grid_container(bst, bex) { continue }
+            let bh = get_inline_hints(extras, blocks[bi].dom_id)
+            if bst.flex_reverse || bh.flex_reverse || bex.flex_reverse {
+                let kids_opt: Option<(bool, Vec<BlockId>)> = match std.mem.replace(mut blocks[bi].kind, BlockKind.Rule) {
+                    .FlexRow { children } => .Some((true, move children))
+                    .Container { children } => .Some((false, move children))
+                    other => {
+                        blocks[bi].kind = move other
+                        .None
+                    }
+                }
+                if kids_opt is .Some((is_fr, kids)) {
+                    let inflow_rev: Vec<BlockId> = []
+                    for k in kids {
+                        let p = blocks[k.index()].style.position
+                        if p != .Absolute && p != .Fixed { inflow_rev.push(k) }
+                    }
+                    let out: Vec<BlockId> = Vec.with_capacity(kids.len())
+                    let ri = inflow_rev.len()
+                    for k in kids {
+                        let p = blocks[k.index()].style.position
+                        if p == .Absolute || p == .Fixed {
+                            out.push(k)
+                        } else {
+                            ri -= 1
+                            out.push(inflow_rev[ri])
+                        }
+                    }
+                    blocks[bi].kind = if is_fr {
+                        BlockKind.FlexRow { children: move out }
+                    } else {
+                        BlockKind.Container { children: move out }
+                    }
+                }
             }
         }
     }
@@ -4245,7 +4509,7 @@ priv fn is_interactive_dom_node(dom: html.Arena, id: html.NodeId) -> bool {
 }
 
 priv fn is_embedded_block_tag(tag: str) -> bool {
-    tag == "svg" || tag == "canvas" || is_form_control_tag(tag)
+    tag == "svg" || tag == "canvas" || tag == "object" || tag == "embed" || is_form_control_tag(tag)
 }
 
 priv fn subtree_has_embedded_block_fast(
@@ -4763,33 +5027,96 @@ priv fn parse_data_svg_intrinsic(src: str) -> (Option<f32>, Option<f32>, Option<
     (sw, sh, ar)
 }
 
+priv fn parse_filename_dims_hint(src: str) -> Option<(f32, f32)> {
+    // Parse explicit `<W>x<H>` dimension token in image filename basename (e.g. `100x100-green.png`).
+    let bs: [u8] = src
+    let n = bs.len()
+    let end = n
+    for i in 0..n {
+        if bs[i] == '?' || bs[i] == '#' {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0
+    for i in 0..end {
+        if bs[i] == '/' { start = i + 1 }
+    }
+    let i = start
+    while i < end {
+        if bs[i] >= '0' && bs[i] <= '9' {
+            let prev_ok = i == start || !((bs[i - 1] >= 'a' && bs[i - 1] <= 'z') || (bs[i - 1] >= 'A' && bs[i - 1] <= 'Z') || (bs[i - 1] >= '0' && bs[i - 1] <= '9'))
+            if prev_ok {
+                let w_end = i
+                while w_end < end && bs[w_end] >= '0' && bs[w_end] <= '9' { w_end += 1 }
+                if w_end < end && (bs[w_end] == 'x' || bs[w_end] == 'X') && w_end + 1 < end && bs[w_end + 1] >= '0' && bs[w_end + 1] <= '9' {
+                    let h_start = w_end + 1
+                    let h_end = h_start
+                    while h_end < end && bs[h_end] >= '0' && bs[h_end] <= '9' { h_end += 1 }
+                    let next_ok = h_end == end || !((bs[h_end] >= 'a' && bs[h_end] <= 'z') || (bs[h_end] >= 'A' && bs[h_end] <= 'Z') || (bs[h_end] >= '0' && bs[h_end] <= '9'))
+                    if next_ok {
+                        let wv: view str = src[i..w_end]
+                        let hv: view str = src[h_start..h_end]
+                        if (try std.num.parse_u64(wv.to_owned())).ok() is .Some(w) && (try std.num.parse_u64(hv.to_owned())).ok() is .Some(h) {
+                            if w >= 1 && w <= 10000 && h >= 1 && h <= 10000 {
+                                return .Some((w.to_f32(), h.to_f32()))
+                            }
+                        }
+                    }
+                    i = h_end
+                    continue
+                }
+                i = w_end
+                continue
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
 priv fn build_image_meta(
     base_url: std.url.Url,
     el: html.ElementData,
     st: css.ComputedStyle,
     viewport_width: f32,
+    keep_all_elements: bool = false,
 ) -> Option<ImageMeta> {
     let .Some(raw_src) = el.attr("src") else { return .None }
     let .Some(src) = resolve_image_src(base_url, raw_src) else { return .None }
     let alt = (el.attr("alt") ?? "").trim()
     let svg_info = parse_data_svg_intrinsic(src)
+    let file_hint = if html.ascii_lower(src).starts_with("data:") {
+        Option<(f32, f32)>.None
+    } else {
+        parse_filename_dims_hint(src)
+    }
 
     let attr_w: Option<f32> = match el.attr("width") {
         .Some(raw_w) => parse_img_len(raw_w)
         .None => svg_info.0
     }
+    let attr_h: Option<f32> = match el.attr("height") {
+        .Some(raw_h) => parse_img_len(raw_h)
+        .None => svg_info.1
+    }
     let wanted_w: Option<f32> = match attr_w {
         .Some(w) => .Some(w)
-        .None => match st.width {
-            .Some(sw) if sw > 0.0 => .Some(sw)
-            _ => .None
+        .None => if keep_all_elements && file_hint.is_some() {
+            .None
+        } else {
+            match st.width {
+                .Some(sw) if sw > 0.0 => .Some(sw)
+                _ => .None
+            }
         }
     }
-    let wanted_h: Option<f32> = match el.attr("height") {
-        .Some(raw_h) => parse_img_len(raw_h)
-        .None => match svg_info.1 {
-            .Some(sh) => .Some(sh)
-            .None => match st.height {
+    let wanted_h: Option<f32> = match attr_h {
+        .Some(h) => .Some(h)
+        .None => if keep_all_elements && file_hint.is_some() {
+            .None
+        } else {
+            match st.height {
                 .Some(sh) if sh > 0.0 => .Some(sh)
                 _ => .None
             }
@@ -4840,9 +5167,19 @@ priv fn build_image_meta(
         }
         return .Some(ImageMeta { src, alt, width, height })
     }
+    if keep_all_elements {
+        if file_hint is .Some(fh) {
+            let iw = attr_w ?? fh.0
+            let ih = attr_h ?? fh.1
+            return .Some(ImageMeta { src, alt, width: iw, height: ih })
+        }
+        let iw = attr_w ?? (attr_h ?? 16.0)
+        let ih = attr_h ?? (attr_w ?? 16.0)
+        return .Some(ImageMeta { src, alt, width: iw, height: ih })
+    }
     if wanted_w is .Some(w) {
         if wanted_h is .Some(h) {
-            if w > max_w {
+            if !keep_all_elements && w > max_w {
                 width = max_w
                 height = h * (max_w / w)
             } else {
@@ -4850,12 +5187,12 @@ priv fn build_image_meta(
                 height = h
             }
         } else {
-            width = f32_min(w, max_w)
+            width = if keep_all_elements { w } else { f32_min(w, max_w) }
             height = width * 9.0 / 16.0
         }
     } else if wanted_h is .Some(h) {
         let inferred_w = h * 16.0 / 9.0
-        if inferred_w > max_w {
+        if !keep_all_elements && inferred_w > max_w {
             width = max_w
             height = h * (max_w / inferred_w)
         } else {
@@ -4863,7 +5200,7 @@ priv fn build_image_meta(
             height = h
         }
     } else {
-        width = f32_min(320.0, max_w)
+        width = if keep_all_elements { 320.0 } else { f32_min(320.0, max_w) }
         height = width * 9.0 / 16.0
     }
 
@@ -4879,7 +5216,7 @@ priv fn build_image_block(
 ) -> Vec<BlockId> {
     let element_id = el.id()
     let alt = (el.attr("alt") ?? "").trim()
-    let meta_opt = build_image_meta(b.base_url, el, st, b.viewport_width)
+    let meta_opt = build_image_meta(b.base_url, el, st, b.viewport_width, b.keep_all_elements)
     let label = if !alt.is_empty() {
         "[image: $alt]"
     } else if meta_opt.is_some() {
@@ -4938,6 +5275,13 @@ priv fn build_table_cell(
     id: html.NodeId,
 ) -> BlockId {
     let st = styles.get(id)
+    apply_logical_override(b.extras, id, mut st)
+    if b.keep_all_elements {
+        let cex = get_layout_extra(b.extras, id)
+        if !cex.has_author_padding {
+            st.padding = css.Edges.all(1.0)
+        }
+    }
     let .Element(el) = dom.nodes[id.index()].kind else {
         return alloc_block(mut b, BlockNode {
             id: BlockId { raw: 0 }
@@ -4957,8 +5301,16 @@ priv fn build_table_cell(
         let saw_other = false
         let cur = dom.nodes[id.index()].first_child
         while cur is .Some(c) {
-            if !has_block_child && subtree_has_embedded_block_fast(dom, styles, c) {
-                has_block_child = true
+            if !has_block_child {
+                if subtree_has_embedded_block_fast(dom, styles, c) {
+                    has_block_child = true
+                } else if dom.nodes[c.index()].kind is .Element(_) {
+                    let cex = get_layout_extra(b.extras, c)
+                    let ch = get_inline_hints(b.extras, c)
+                    if cex.display_inline_block || ch.is_inline_block {
+                        has_block_child = true
+                    }
+                }
             }
             if !is_hidden_node(dom, styles, c) {
                 match dom.nodes[c.index()].kind {
@@ -5080,7 +5432,9 @@ priv fn build_table(
     move element_id: Option<str>,
     move st: css.ComputedStyle,
 ) -> Vec<BlockId> {
-    let table_kids: Vec<BlockId> = []
+    let top_captions: Vec<BlockId> = []
+    let body_kids: Vec<BlockId> = []
+    let bottom_captions: Vec<BlockId> = []
     let direct = flattened_children_ids(dom, styles, id)
     for c in direct {
         if is_hidden_node(dom, styles, c) { continue }
@@ -5088,7 +5442,7 @@ priv fn build_table(
         if dom.nodes[c.index()].kind is .Element(cel) {
             if cel.tag == "tr" {
                 if build_table_row(dom, styles, mut b, c) is .Some(rbid) {
-                    table_kids.push(rbid)
+                    body_kids.push(rbid)
                 }
             } else if cel.tag == "thead" || cel.tag == "tbody" || cel.tag == "tfoot" {
                 let sec_id = cel.id()
@@ -5104,19 +5458,30 @@ priv fn build_table(
                                 }
                                 anchored = true
                             }
-                            table_kids.push(rbid)
+                            body_kids.push(rbid)
                         }
                     }
                 }
-            } else if cel.tag == "caption" || cs.display == .Block || cs.display == .Flex || cel.tag == "img" || is_embedded_block_tag(cel.tag) {
+            } else if cel.tag == "caption" {
                 let built = build_block(dom, styles, mut b, c, .None)
-                table_kids.append_move(move built)
+                if get_layout_extra(b.extras, c).caption_side_bottom {
+                    bottom_captions.append_move(move built)
+                } else {
+                    top_captions.append_move(move built)
+                }
+            } else if cs.display == .Block || cs.display == .Flex || cel.tag == "img" || is_embedded_block_tag(cel.tag) {
+                let built = build_block(dom, styles, mut b, c, .None)
+                body_kids.append_move(move built)
             }
         }
     }
+    let table_kids: Vec<BlockId> = Vec.with_capacity(top_captions.len() + body_kids.len() + bottom_captions.len())
+    table_kids.append_move(move top_captions)
+    table_kids.append_move(move body_kids)
+    table_kids.append_move(move bottom_captions)
     if table_kids.is_empty() { return [] }
     let tex = get_layout_extra(b.extras, id)
-    if tex.border_collapse {
+    if tex.border_collapse || b.keep_all_elements {
         if !tex.has_author_border {
             st.border_width = 0.0
             st.border_top_width = 0.0
@@ -5126,9 +5491,10 @@ priv fn build_table(
             st.border_color = .None
             st.border_radius = 0.0
         }
-        if !tex.has_author_margin {
-            st.margin = css.Edges {}
-        }
+        if (tex.author_margin_mask & 1) == 0 { st.margin.top = 0.0 }
+        if (tex.author_margin_mask & 2) == 0 { st.margin.right = 0.0 }
+        if (tex.author_margin_mask & 4) == 0 { st.margin.bottom = 0.0 }
+        if (tex.author_margin_mask & 8) == 0 { st.margin.left = 0.0 }
     }
     let bid = alloc_block(mut b, BlockNode {
         id: BlockId { raw: 0 }
@@ -5737,6 +6103,22 @@ priv fn build_block_in(
 
     if tag == "canvas" {
         return build_canvas_block(mut b, id, el, move st, move list_marker)
+    }
+
+    if tag == "object" || tag == "embed" {
+        if b.keep_all_elements || st.width.is_some() || st.height.is_some() || st.width_mode == .Percent || st.height_mode == .Percent {
+            let bid = alloc_block(mut b, BlockNode {
+                id: BlockId { raw: 0 }
+                dom_id: id
+                tag
+                element_id
+                style: st
+                is_canvas: true
+                interactive: is_interactive_element(el)
+                kind: .Container { children: [] }
+            })
+            return [bid]
+        }
     }
 
     if is_form_control_tag(tag) {
@@ -6832,6 +7214,8 @@ priv struct InlineLayoutHints {
     flex_shrink: Option<f32> = .None
     flex_basis_px: Option<f32> = .None
     flex_basis_is_content: bool = false
+    invalid_flex_shorthand: bool = false
+    flex_basis_is_zero_pct: bool = false
     align_self: Option<css.AlignItems> = .None
     align_content: Option<css.JustifyContent> = .None
     align_content_physical: u8 = 0
@@ -7124,6 +7508,8 @@ priv fn parse_inline_layout_hints_from_style(raw_style: str) -> InlineLayoutHint
             } else {
                 false
             }
+            h.invalid_flex_shorthand = is_invalid_flex_shorthand_val(clean)
+            h.flex_basis_is_zero_pct = is_flex_zero_pct_shorthand(clean)
         } else if prop == "flex-shrink" {
             if (try std.num.parse_f64(clean)).ok() is .Some(v) {
                 if v >= 0.0 { h.flex_shrink = .Some(v.to_f32()) }
@@ -7372,6 +7758,175 @@ priv fn measure_intrinsic_widths_opts(
     )
 }
 
+priv fn parse_pos_u32_attr(dom: html.Arena, dom_id: html.NodeId, attr: str) -> Option<u32> {
+    if dom.get_element_attr(dom_id, attr) is .Some(raw) {
+        if (try std.num.parse_u64(raw.trim())).ok() is .Some(v) && v > 0 {
+            return .Some(v.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn form_control_intrinsic_width(
+    dom: html.Arena,
+    dom_id: html.NodeId,
+    fc: FormControlMeta,
+    st: css.ComputedStyle,
+    kind: BlockKind,
+    metrics: FontMetricsSpec,
+) -> f32 {
+    if fc.tag == "input" && (fc.input_type == "checkbox" || fc.input_type == "radio") {
+        f32_max(st.font_size + 4.0, 20.0)
+    } else if fc.tag == "textarea" {
+        match parse_pos_u32_attr(dom, dom_id, "cols") {
+            .Some(cols) => cols.to_f32() * st.font_size * metrics.mono_width_ratio + 16.0
+            .None => 320.0
+        }
+    } else if fc.tag == "button"
+        || (fc.tag == "input" && (fc.input_type == "submit" || fc.input_type == "button" || fc.input_type == "reset"))
+    {
+        let btn_style = TextMeasureStyle { font_size: st.font_size, bold: true, monospace: st.monospace }
+        let tw = match kind {
+            .Paragraph { text, runs, .. } => measure_runs_range_width(text, runs, 0, text.len(), btn_style, metrics)
+            _ => 64.0
+        }
+        f32_max(tw + 24.0, 64.0)
+    } else if fc.tag == "input" {
+        match parse_pos_u32_attr(dom, dom_id, "size") {
+            .Some(sz) => sz.to_f32() * st.font_size * metrics.char_width_ratio + 12.0
+            .None => 240.0
+        }
+    } else {
+        240.0
+    }
+}
+
+priv fn estimate_flex_child_vert_h(blocks: Vec<BlockNode>, bid: BlockId, depth: u32) -> f32 {
+    if depth > 8 { return 0.0 }
+    let idx = bid.index()
+    if idx >= blocks.len() { return 0.0 }
+    let st = blocks[idx].style
+    let ve = style_v_extras(st)
+    if st.height is .Some(h) && h >= 0.0 {
+        return resolve_box_height(blocks[idx].tag, st, h)
+    }
+    match blocks[idx].kind {
+        .Container { children } | .FlexRow { children } => {
+            let sum: f32 = 0.0
+            let mx: f32 = 0.0
+            let is_vert_inline = st.writing_mode != .HorizontalTb
+            for c in children {
+                let cst = blocks[c.index()].style
+                if cst.position == .Absolute || cst.position == .Fixed { continue }
+                let ch = estimate_flex_child_vert_h(blocks, c, depth + 1) + cst.margin.top + cst.margin.bottom
+                sum += ch
+                if ch > mx { mx = ch }
+            }
+            ve + (if is_vert_inline && blocks[idx].tag != "__inline_row" { mx } else { sum })
+        }
+        _ => ve
+    }
+}
+
+priv fn collect_clamped_vert_line_w(
+    blocks: Vec<BlockNode>,
+    dom: html.Arena,
+    extras: LayoutExtras,
+    bid: BlockId,
+    mut rem: u32,
+    metrics: FontMetricsSpec,
+    mut cache: LayoutCache,
+) -> f32 {
+    if rem == 0 { return 0.0 }
+    let idx = bid.index()
+    let st = blocks[idx].style
+    match blocks[idx].kind {
+        .Paragraph { text, .. } => {
+            let n = text.len()
+            let nlines: u32 = 1
+            for i in 0..n {
+                if text.byte(i) == '\n' { nlines += 1 }
+            }
+            let take = if nlines < rem { nlines } else { rem }
+            rem -= take
+            take.to_f32() * st.font_size * st.line_height
+        }
+        .Container { children } | .FlexRow { children } => {
+            if blocks[idx].tag == "__inline_row" {
+                rem -= 1
+                let ci = measure_intrinsic_widths(blocks, dom, extras, bid, metrics, mut cache)
+                return f32_max(ci.max_w, 0.0)
+            }
+            let total: f32 = 0.0
+            for c in children {
+                if rem == 0 { break }
+                let cst = blocks[c.index()].style
+                if cst.position == .Absolute || cst.position == .Fixed { continue }
+                total += collect_clamped_vert_line_w(blocks, dom, extras, c, mut rem, metrics, mut cache)
+            }
+            total
+        }
+        _ => 0.0
+    }
+}
+
+priv fn find_clamped_last_baseline(
+    blocks: Vec<BlockNode>,
+    extras: LayoutExtras,
+    bid: BlockId,
+    mut rem: u32,
+    horiz_cross: bool,
+) -> Option<f32> {
+    if rem == 0 { return .None }
+    let idx = bid.index()
+    if idx >= blocks.len() { return .None }
+    let b = blocks[idx]
+    let r = b.rect
+    let st = b.style
+    match b.kind {
+        .Paragraph { .. } => {
+            let lines = b.lines
+            if lines.is_empty() { return .None }
+            let nlines = lines.len().to_u32()
+            let take = if nlines < rem { nlines } else { rem }
+            rem -= take
+            if horiz_cross {
+                let bdr_l = style_border_left(st) + f32_max(st.padding.left, 0.0)
+                let bdr_r = style_border_right(st) + f32_max(st.padding.right, 0.0)
+                let content_w = f32_max(r.width - bdr_l - bdr_r, 0.0)
+                let lh = if nlines > 0 && content_w > 0.0 { content_w / nlines.to_f32() } else { st.font_size }
+                if st.writing_mode == .VerticalRl {
+                    .Some(r.x + r.width - bdr_r - (take.to_f32() - 0.5) * lh)
+                } else {
+                    .Some(r.x + bdr_l + (take.to_f32() - 0.5) * lh)
+                }
+            } else {
+                let ln = lines[(take - 1).to_u64()]
+                let ascent = if ln.height > 0.0 { ln.height * 0.8 } else { st.font_size * 0.8 }
+                .Some(ln.y + ascent)
+            }
+        }
+        .Container { children } | .FlexRow { children } => {
+            if b.tag == "__inline_row" {
+                rem -= 1
+                let cbl = compute_block_baseline_offset(blocks, extras, bid, true, horiz_cross, 1)
+                return .Some((if horiz_cross { r.x } else { r.y }) + cbl)
+            }
+            let last_bl: Option<f32> = .None
+            for c in children {
+                if rem == 0 { break }
+                let cp = blocks[c.index()].style.position
+                if cp == .Absolute || cp == .Fixed { continue }
+                if find_clamped_last_baseline(blocks, extras, c, mut rem, horiz_cross) is .Some(v) {
+                    last_bl = .Some(v)
+                }
+            }
+            last_bl
+        }
+        _ => .None
+    }
+}
+
 priv fn measure_intrinsic_widths_core(
     blocks: Vec<BlockNode>,
     dom: html.Arena,
@@ -7450,6 +8005,10 @@ priv fn measure_intrinsic_widths_core(
     } else if blocks[idx].image is .Some(img) && img.width > 0.0 {
         inner_min = img.width
         inner_max = img.width
+    } else if blocks[idx].form_control is .Some(fc) {
+        let fcw = form_control_intrinsic_width(dom, blocks[idx].dom_id, fc, st, blocks[idx].kind, metrics)
+        inner_min = fcw
+        inner_max = fcw
     } else if is_grid_container(st, extra) {
         let kids: Vec<BlockId> = match blocks[idx].kind {
             .Container { children } | .FlexRow { children } => children.clone()
@@ -7515,7 +8074,7 @@ priv fn measure_intrinsic_widths_core(
             .Rule => {}
             .Container { children } => {
                 let is_col_wrap_flex = st.display == .Flex
-                    && st.flex_direction == .Column
+                    && ((st.flex_direction == .Column) == (st.writing_mode == .HorizontalTb))
                     && !is_grid_container(st, extra)
                     && (st.flex_wrap || match extra.flex_wrap_mode {
                         .Some(.Wrap) | .Some(.WrapReverse) | .Some(.Balance) | .Some(.BalanceReverse) => true
@@ -7589,7 +8148,8 @@ priv fn measure_intrinsic_widths_core(
                         } else if cst.min_height is .Some(mh) {
                             resolve_box_height(blocks[ci_idx].tag, cst, f32_max(mh, 0.0))
                         } else {
-                            style_v_extras(cst)
+                            let est_h = estimate_flex_child_vert_h(blocks, c, 0)
+                            f32_max(est_h, style_v_extras(cst))
                         }
                         c_hs.push(c_bh + cst.margin.top + cst.margin.bottom)
                         let c_outer_w = f32_max(ci.max_w, 0.0)
@@ -7636,6 +8196,64 @@ priv fn measure_intrinsic_widths_core(
                         && tag != "__inline_row"
                         && st.display != .Flex
                         && !is_grid_container(st, extra)
+                    if is_vert_block_stack && extra.line_clamp > 0 {
+                        let rem_lc = extra.line_clamp
+                        let clamped_w = collect_clamped_vert_line_w(blocks, dom, extras, bid, mut rem_lc, metrics, mut cache)
+                        inner_min = clamped_w
+                        inner_max = clamped_w
+                    } else if is_vert_block_stack && extra.column_count > 1 && tag != "table" {
+                        let total_w: f32 = 0.0
+                        let cur_run_max: f32 = 0.0
+                        let in_run = false
+                        for c in children {
+                            let cidx = c.index()
+                            let cst = blocks[cidx].style
+                            if cst.position == .Absolute || cst.position == .Fixed { continue }
+                            let ci = measure_intrinsic_widths(blocks, dom, extras, c, metrics, mut cache)
+                            let cw_m = f32_max(ci.max_w, 0.0)
+                            if get_layout_extra(extras, blocks[cidx].dom_id).column_span_all {
+                                if in_run {
+                                    total_w += cur_run_max
+                                    cur_run_max = 0.0
+                                    in_run = false
+                                }
+                                total_w += cw_m
+                            } else {
+                                in_run = true
+                                if cw_m > cur_run_max { cur_run_max = cw_m }
+                            }
+                        }
+                        if in_run { total_w += cur_run_max }
+                        inner_min = total_w
+                        inner_max = total_w
+                    } else if is_vert_block_stack && tag == "table" {
+                        let bsp_h: f32 = if extra.border_collapse {
+                            0.0
+                        } else {
+                            extra.border_spacing_h ?? (if extras.keep_all_elements { 2.0 } else { 0.0 })
+                        }
+                        let total_w: f32 = bsp_h * 2.0
+                        for c in children {
+                            let cidx = c.index()
+                            let cst = blocks[cidx].style
+                            if cst.position == .Absolute || cst.position == .Fixed { continue }
+                            if blocks[cidx].tag == "tr" {
+                                let row_w: f32 = 0.0
+                                if blocks[cidx].kind is .FlexRow { children: cells } {
+                                    for cell in cells {
+                                        let ci = measure_intrinsic_widths(blocks, dom, extras, cell, metrics, mut cache)
+                                        if ci.max_w > row_w { row_w = ci.max_w }
+                                    }
+                                }
+                                total_w += row_w
+                            } else {
+                                let ci = measure_intrinsic_widths(blocks, dom, extras, c, metrics, mut cache)
+                                total_w += f32_max(ci.max_w, 0.0)
+                            }
+                        }
+                        inner_min = total_w
+                        inner_max = total_w
+                    } else {
                     let block_max: f32 = 0.0
                     let vert_block_sum: f32 = 0.0
                     let vert_min_sum: f32 = 0.0
@@ -7690,6 +8308,7 @@ priv fn measure_intrinsic_widths_core(
                             block_max = f32_max(block_max, max_bl_before + max_bl_after)
                         }
                         inner_max = f32_max(f32_max(block_max, float_sum), inner_min)
+                    }
                     }
                 }
             }
@@ -9167,7 +9786,7 @@ priv fn compute_block_inner_baseline(
                 .None
             } else {
                 let is_grid = is_grid_container(st, ex)
-                let is_flex = st.display == .Flex && !is_grid && b.tag != "__inline_row"
+                let is_flex = st.display == .Flex && !is_grid && b.tag != "__inline_row" && b.tag != "tr"
                 let found: Option<f32> = .None
                 if is_flex {
                     // CSS Flexbox §9.6: visually first/last flex line; if any item on that line
@@ -9369,6 +9988,109 @@ priv fn compute_block_inner_baseline(
                             .Some(v) => .Some(v)
                             .None => fallback_bl
                         }
+                    }
+                } else if b.tag == "table" {
+                    // CSSWG #7655: Table first baseline = first baseline of first row;
+                    // Table last baseline = first baseline of last row (skipping captions).
+                    let target_tr: Option<BlockId> = .None
+                    for c in children {
+                        let cidx = c.index()
+                        let cp = blocks[cidx].style.position
+                        if cp == .Absolute || cp == .Fixed { continue }
+                        if blocks[cidx].tag == "tr" {
+                            if target_tr.is_none() || is_last {
+                                target_tr = .Some(c)
+                            }
+                            if !is_last { break }
+                        }
+                    }
+                    if target_tr is .Some(tr_id) {
+                        let tr_r = blocks[tr_id.index()].rect
+                        let tr_bl = compute_block_baseline_offset(blocks, extras, tr_id, false, horiz_cross, depth + 1)
+                        found = .Some((if horiz_cross { tr_r.x - r.x } else { tr_r.y - r.y }) + tr_bl)
+                    }
+                } else if b.tag == "tr" {
+                    // Table row baseline: deepest (block-end-most) first baseline among cells with inner baseline,
+                    // else fallback to deepest content-box block-end across cells.
+                    let best_inner: Option<f32> = .None
+                    let best_fallback: Option<f32> = .None
+                    let is_vrl = horiz_cross && st.writing_mode == .VerticalRl
+                    for c in children {
+                        let cidx = c.index()
+                        let cr = blocks[cidx].rect
+                        let cst = blocks[cidx].style
+                        let rel_origin = if horiz_cross { cr.x - r.x } else { cr.y - r.y }
+                        if compute_block_inner_baseline(blocks, extras, c, false, horiz_cross, depth + 1) is .Some(cbl) {
+                            let val = rel_origin + cbl
+                            best_inner = match best_inner {
+                                .None => .Some(val)
+                                .Some(prev) => .Some(if is_vrl { f32_min(prev, val) } else { f32_max(prev, val) })
+                            }
+                        } else {
+                            let cb_end: f32 = if horiz_cross {
+                                if is_vrl {
+                                    rel_origin + style_border_left(cst) + f32_max(cst.padding.left, 0.0)
+                                } else {
+                                    rel_origin + cr.width - style_border_right(cst) - f32_max(cst.padding.right, 0.0)
+                                }
+                            } else {
+                                rel_origin + cr.height - style_border_bottom(cst) - f32_max(cst.padding.bottom, 0.0)
+                            }
+                            best_fallback = match best_fallback {
+                                .None => .Some(cb_end)
+                                .Some(prev) => .Some(if is_vrl { f32_min(prev, cb_end) } else { f32_max(prev, cb_end) })
+                            }
+                        }
+                    }
+                    found = match best_inner {
+                        .Some(v) => .Some(v)
+                        .None => best_fallback
+                    }
+                } else if ex.column_count > 1 {
+                    // CSSWG #7639: Multicol first baseline = first spanner or first column;
+                    // last baseline = last spanner or deepest last baseline across last column group.
+                    let inflow: Vec<BlockId> = []
+                    for c in children {
+                        let cp = blocks[c.index()].style.position
+                        if cp != .Absolute && cp != .Fixed { inflow.push(c) }
+                    }
+                    if !inflow.is_empty() {
+                        if !is_last {
+                            let cid = inflow[0]
+                            let cr = blocks[cid.index()].rect
+                            let cbl = compute_block_baseline_offset(blocks, extras, cid, false, horiz_cross, depth + 1)
+                            found = .Some((if horiz_cross { cr.x - r.x } else { cr.y - r.y }) + cbl)
+                        } else {
+                            let last_cid = inflow[inflow.len() - 1]
+                            if get_layout_extra(extras, blocks[last_cid.index()].dom_id).column_span_all {
+                                let cr = blocks[last_cid.index()].rect
+                                let cbl = compute_block_baseline_offset(blocks, extras, last_cid, true, horiz_cross, depth + 1)
+                                found = .Some((if horiz_cross { cr.x - r.x } else { cr.y - r.y }) + cbl)
+                            } else {
+                                let is_vrl = horiz_cross && st.writing_mode == .VerticalRl
+                                let best_v: Option<f32> = .None
+                                let idx_c = inflow.len()
+                                while idx_c > 0 {
+                                    idx_c -= 1
+                                    let cid = inflow[idx_c]
+                                    if get_layout_extra(extras, blocks[cid.index()].dom_id).column_span_all { break }
+                                    let cr = blocks[cid.index()].rect
+                                    let cbl = compute_block_baseline_offset(blocks, extras, cid, true, horiz_cross, depth + 1)
+                                    let val = (if horiz_cross { cr.x - r.x } else { cr.y - r.y }) + cbl
+                                    best_v = match best_v {
+                                        .None => .Some(val)
+                                        .Some(prev) => .Some(if is_vrl { f32_min(prev, val) } else { f32_max(prev, val) })
+                                    }
+                                }
+                                found = best_v
+                            }
+                        }
+                    }
+                } else if ex.line_clamp > 0 && is_last && b.tag != "__inline_row" {
+                    let rem_lc = ex.line_clamp
+                    let origin = if horiz_cross { r.x } else { r.y }
+                    if find_clamped_last_baseline(blocks, extras, bid, mut rem_lc, horiz_cross) is .Some(abs_bl) {
+                        found = .Some(abs_bl - origin)
                     }
                 } else {
                     // Normal block container or __inline_row: first (or last) in-flow child.
@@ -10003,17 +10725,46 @@ priv fn solve_flex_row_ordered(
                 .None => match min_w_pct_opt {
                     .Some(mnp) => if mnp > 0.0 { resolve_box_width(ctag, cst, f32_max(inner_w * mnp / 100.0, 0.0)) } else { 0.0 }
                     .None => if !is_inline_row && cst.min_width_mode == .Auto && c_overflow_x_vis {
-                        // CSS Flexbox §4.5 automatic minimum width = min(content min-content, specified/max width).
+                        // CSS Flexbox §4.5 automatic minimum width = min(content, transferred, specified) clamped by max.
                         let is_empty_c = cextra.contain.size || cextra.contain.inline_size || match blocks[cidx].kind {
                             .Container { children } => children.is_empty()
                             _ => false
                         }
-                        let content_min = if is_empty_c {
-                            style_h_extras(cst)
+                        let c_he = style_h_extras(cst)
+                        let c_ve = style_v_extras(cst)
+                        let c_is_bb = is_border_box(ctag, cst)
+                        let auto_min: f32 = if blocks[cidx].image is .Some(img) && img.width > 0.0 && img.height > 0.0 && blocks[cidx].image_has_aspect_ratio {
+                            let ar = img.width / img.height
+                            let eff_min_hc: Option<f32> = match cst.min_height {
+                                .Some(mh) if mh >= 0.0 => .Some(f32_max(resolve_box_h_fast(c_is_bb, c_ve, mh) - c_ve, 0.0))
+                                _ => .None
+                            }
+                            let eff_max_hc: Option<f32> = match cst.max_height {
+                                .Some(mxh) if mxh >= 0.0 => .Some(f32_max(resolve_box_h_fast(c_is_bb, c_ve, mxh) - c_ve, 0.0))
+                                _ => .None
+                            }
+                            let content_w_c = img.width
+                            if eff_max_hc is .Some(mxhc) { content_w_c = f32_min(content_w_c, mxhc * ar) }
+                            if eff_min_hc is .Some(mnhc) { content_w_c = f32_max(content_w_c, mnhc * ar) }
+                            let res_min = content_w_c + c_he
+                            if item_def_cross_h is .Some(dch) {
+                                let dch_c = f32_max(dch - c_ve, 0.0)
+                                let trans_w = dch_c * ar + c_he
+                                if eff_max_hc is .Some(mxhc) { trans_w = f32_min(trans_w, mxhc * ar + c_he) }
+                                if eff_min_hc is .Some(mnhc) { trans_w = f32_max(trans_w, mnhc * ar + c_he) }
+                                res_min = f32_min(res_min, trans_w)
+                                if cst.height.is_some() {
+                                    // Explicit cross size makes transferred suggestion take precedence over intrinsic content if larger.
+                                    res_min = trans_w
+                                }
+                            }
+                            res_min
+                        } else if is_empty_c {
+                            c_he
                         } else {
                             let iw_min = measure_intrinsic_widths_opts(blocks, dom, extras, child, metrics, true, true, mut cache)
                             cached_iw = .Some(iw_min)
-                            let cm = f32_max(iw_min.min_w - hm + c_pad_pct_h, style_h_extras(cst))
+                            let cm = f32_max(iw_min.min_w - hm + c_pad_pct_h, c_he)
                             if item_def_cross_h is .Some(dch) {
                                 if measure_transferred_width_for_definite_h(blocks, extras, child, dch, 0) is .Some(tw) {
                                     cm = f32_max(cm, tw)
@@ -10021,7 +10772,6 @@ priv fn solve_flex_row_ordered(
                             }
                             cm
                         }
-                        let auto_min = content_min
                         if cst.width is .Some(sw) {
                             auto_min = f32_min(auto_min, resolve_box_width(ctag, cst, f32_max(sw, 0.0)))
                         }
@@ -10083,7 +10833,26 @@ priv fn solve_flex_row_ordered(
             base_box_w = resolve_box_width(ctag, cst, f32_max(inner_w * wp / 100.0, 0.0))
             has_explicit_w = true
         } else if blocks[cidx].image is .Some(img) && img.width > 0.0 {
-            base_box_w = img.width + style_h_extras(cst)
+            let c_he = style_h_extras(cst)
+            let c_ve = style_v_extras(cst)
+            let c_is_bb = is_border_box(ctag, cst)
+            if blocks[cidx].image_has_aspect_ratio && img.height > 0.0 {
+                let ar = img.width / img.height
+                let eff_ch: f32 = if item_def_cross_h is .Some(dch) {
+                    f32_max(dch - c_ve, 0.0)
+                } else {
+                    img.height
+                }
+                if cst.max_height is .Some(mxh) && mxh >= 0.0 {
+                    eff_ch = f32_min(eff_ch, f32_max(resolve_box_h_fast(c_is_bb, c_ve, mxh) - c_ve, 0.0))
+                }
+                if cst.min_height is .Some(mnh) && mnh >= 0.0 {
+                    eff_ch = f32_max(eff_ch, f32_max(resolve_box_h_fast(c_is_bb, c_ve, mnh) - c_ve, 0.0))
+                }
+                base_box_w = eff_ch * ar + c_he
+            } else {
+                base_box_w = img.width + c_he
+            }
             has_explicit_w = true
         } else if is_inline_row {
             let is_empty_c = match blocks[cidx].kind {
@@ -10501,6 +11270,13 @@ priv fn solve_flex_row_ordered(
             let slot_w = bw + specs[si].hm
             let child_y = cy + child_mt
             specs[si].abs_start = abs_queue.len().to_u32()
+            let row_item_cb_h: Option<f32> = if is_inline_row {
+                definite_inner_h
+            } else if min_inner_h > 0.0 {
+                .Some(min_inner_h)
+            } else {
+                .None
+            }
             let res = solve_block_at_opts_ex(
                 mut blocks,
                 dom,
@@ -10512,7 +11288,7 @@ priv fn solve_flex_row_ordered(
                 .Some(bw),
                 .None,
                 inner_w,
-                if min_inner_h > 0.0 { .Some(min_inner_h) } else { .None },
+                row_item_cb_h,
                 !is_inline_row,
                 metrics,
                 mut cache,
@@ -10689,25 +11465,52 @@ priv fn solve_flex_row_ordered(
                             }
                         let has_def_h_item = blocks[cidx].style.height.is_some()
                             || blocks[cidx].style.aspect_ratio.is_some()
-                            || ((blocks[cidx].style.height_mode == .Percent || ch_s.height_pct.is_some()) && min_inner_h > 0.0)
+                            || blocks[cidx].style.height_mode == .Percent
+                            || ch_s.height_pct.is_some()
                         if !is_inline_row && !has_def_h_item {
                             let target_h = f32_max(align_h - c_mt_s - c_mb_s, 0.0)
-                            if blocks[cidx].style.max_height is .Some(mxh) {
-                                if mxh > 0.0 {
-                                    target_h = f32_min(target_h, resolve_box_height(blocks[cidx].tag, blocks[cidx].style, mxh))
+                            let cb_h_s: Option<f32> = if definite_inner_h.is_some() { definite_inner_h } else if align_h > 0.0 { .Some(align_h) } else { .None }
+                            let max_h_s: Option<f32> = match eval_ex_math(extras, cex_s.str_slot, 6, cb_h_s, blocks[cidx].style.font_size) {
+                                .Some(mxh) if mxh >= 0.0 => .Some(resolve_box_height(blocks[cidx].tag, blocks[cidx].style, mxh))
+                                _ => match blocks[cidx].style.max_height {
+                                    .Some(mxh) if mxh >= 0.0 => .Some(resolve_box_height(blocks[cidx].tag, blocks[cidx].style, mxh))
+                                    _ => match opt_or_f32(ch_s.max_height_pct, cex_s.max_height_pct) {
+                                        .Some(p) if p >= 0.0 => match cb_h_s {
+                                            .Some(chv) => .Some(resolve_box_height(blocks[cidx].tag, blocks[cidx].style, f32_max(chv * p / 100.0, 0.0)))
+                                            .None => .None
+                                        }
+                                        _ => .None
+                                    }
                                 }
                             }
-                            if blocks[cidx].style.min_height is .Some(mnh) {
-                                if mnh > 0.0 {
-                                    target_h = f32_max(target_h, resolve_box_height(blocks[cidx].tag, blocks[cidx].style, mnh))
+                            if max_h_s is .Some(mxh) {
+                                target_h = f32_min(target_h, mxh)
+                            }
+                            let min_h_s: Option<f32> = match eval_ex_math(extras, cex_s.str_slot, 5, cb_h_s, blocks[cidx].style.font_size) {
+                                .Some(mnh) if mnh > 0.0 => .Some(resolve_box_height(blocks[cidx].tag, blocks[cidx].style, mnh))
+                                _ => match blocks[cidx].style.min_height {
+                                    .Some(mnh) if mnh > 0.0 => .Some(resolve_box_height(blocks[cidx].tag, blocks[cidx].style, mnh))
+                                    _ => match opt_or_f32(ch_s.min_height_pct, cex_s.min_height_pct) {
+                                        .Some(p) if p > 0.0 => match cb_h_s {
+                                            .Some(chv) => .Some(resolve_box_height(blocks[cidx].tag, blocks[cidx].style, f32_max(chv * p / 100.0, 0.0)))
+                                            .None => .None
+                                        }
+                                        _ => .None
+                                    }
                                 }
                             }
-                            if target_h > blocks[cidx].rect.height + 0.001
+                            if min_h_s is .Some(mnh) {
+                                target_h = f32_max(target_h, mnh)
+                            }
+                            let h_changed = target_h > blocks[cidx].rect.height + 0.001
                                 || target_h < blocks[cidx].rect.height - 0.001
-                            {
+                            if h_changed {
                                 blocks[cidx].rect.height = target_h
                             }
-                            if subtree_has_pct_height(blocks, extras, cid) {
+                            let need_relayout = subtree_has_pct_height(blocks, extras, cid)
+                                || (h_changed && blocks[cidx].style.display == .Flex && (blocks[cidx].style.flex_direction == .Column) == (blocks[cidx].style.writing_mode == .HorizontalTb))
+                                || (h_changed && is_grid_container(blocks[cidx].style, cex_s))
+                            if need_relayout {
                                 let c_ml_s = eval_ex_math(extras, cex_s.str_slot, 11, .Some(inner_w), blocks[cidx].style.font_size)
                                     ?? match opt_or_f32(ch_s.margin_left_pct, cex_s.margin_left_pct) {
                                         .Some(p) => inner_w * p / 100.0
@@ -10846,7 +11649,8 @@ priv fn solve_flex_row_ordered(
                                 let ch_ac = get_inline_hints(extras, blocks[cidx].dom_id)
                                 let has_def_h_ac = blocks[cidx].style.height.is_some()
                                     || blocks[cidx].style.aspect_ratio.is_some()
-                                    || ((blocks[cidx].style.height_mode == .Percent || ch_ac.height_pct.is_some()) && min_inner_h > 0.0)
+                                    || blocks[cidx].style.height_mode == .Percent
+                                    || ch_ac.height_pct.is_some()
                                 if !has_def_h_ac {
                                     let target_h = f32_max(new_h - blocks[cidx].style.margin.top - blocks[cidx].style.margin.bottom, 0.0)
                                     if blocks[cidx].style.max_height is .Some(mxh) && mxh > 0.0 {
@@ -11039,6 +11843,7 @@ priv fn solve_flex_column(
     align_items: css.AlignItems,
     definite_inner_h: Option<f32>,
     min_inner_h: f32,
+    container_max_h: Option<f32>,
     metrics: FontMetricsSpec,
     mut cache: LayoutCache,
     mut abs_queue: Vec<DeferredPos>,
@@ -11102,9 +11907,12 @@ priv fn solve_flex_column(
     let gap = f32_max(raw_row_gap, 0.0)
     let col_gap = f32_max(raw_col_gap, 0.0)
     let n = ordered.len()
-    let max_inner_h_cap: Option<f32> = match container_style.max_height {
+    let max_inner_h_cap: Option<f32> = match container_max_h {
         .Some(mxh) if mxh >= 0.0 => .Some(f32_max(resolve_box_height("div", container_style, mxh) - style_v_extras(container_style), 0.0))
-        _ => .None
+        _ => match container_style.max_height {
+            .Some(mxh) if mxh >= 0.0 => .Some(f32_max(resolve_box_height("div", container_style, mxh) - style_v_extras(container_style), 0.0))
+            _ => .None
+        }
     }
     let is_wrapping = flex_wrap || match flex_wrap_mode {
         .Some(.Wrap) | .Some(.WrapReverse) | .Some(.Balance) | .Some(.BalanceReverse) => true
@@ -11177,16 +11985,16 @@ priv fn solve_flex_column(
         } else {
             match (if cslot > 0 { eval_ex_math(extras, cslot, 7, h_basis_opt, cst.font_size) } else { Option<f32>.None }) {
                 .Some(fb) => .Some(f32_max(fb, 0.0))
-                .None => if cst.flex_basis.is_some() {
-                    cst.flex_basis
-                } else if cst.flex_basis_mode == .Percent {
+                .None => if cst.flex_basis_mode == .Percent {
                     match cst.flex_basis_percent {
                         .Some(bp) => match h_basis_opt {
                             .Some(hb) => .Some(f32_max(hb * bp / 100.0, 0.0))
-                            .None => chints.flex_basis_px
+                            .None => .None
                         }
-                        .None => chints.flex_basis_px
+                        .None => .None
                     }
+                } else if cst.flex_basis.is_some() {
+                    cst.flex_basis
                 } else {
                     chints.flex_basis_px
                 }
@@ -11220,6 +12028,45 @@ priv fn solve_flex_column(
         let bh: f32 = if eff_basis is .Some(fb) {
             has_basis_hs.push(true)
             resolve_box_h_fast(c_is_bb, c_ve, fb)
+        } else if !is_content_basis && (cst.flex_basis_mode == .MinContent || cst.flex_basis_mode == .MaxContent || cst.flex_basis_mode == .FitContent) {
+            has_basis_hs.push(true)
+            if cst.writing_mode != .HorizontalTb {
+                // Orthogonal vertical-writing-mode item in column flex: vertical axis is its inline axis!
+                let min_v: f32 = 0.0
+                let max_v: f32 = 0.0
+                match blocks[cidx].kind {
+                    .Container { children } | .FlexRow { children } => {
+                        for gc in children {
+                            let gc_st = blocks[gc.index()].style
+                            let gc_h = match gc_st.height {
+                                .Some(gh) if gh >= 0.0 => resolve_box_height(blocks[gc.index()].tag, gc_st, gh)
+                                _ => style_v_extras(gc_st)
+                            } + gc_st.margin.top + gc_st.margin.bottom
+                            if gc_h > min_v { min_v = gc_h }
+                            max_v += gc_h
+                        }
+                    }
+                    _ => {}
+                }
+                let min_box = min_v + c_ve
+                let max_box = max_v + c_ve
+                if cst.flex_basis_mode == .MinContent {
+                    min_box
+                } else if cst.flex_basis_mode == .MaxContent {
+                    max_box
+                } else {
+                    let avail_h = f32_max((h_basis_opt ?? max_box) - c_mt - c_mb, 0.0)
+                    f32_min(max_box, f32_max(min_box, avail_h))
+                }
+            } else {
+                let da: Vec<DeferredPos> = []
+                let df: Vec<DeferredPos> = []
+                let mres = solve_block_at_opts_ex(
+                    mut blocks, dom, extras, cid, start_x, start_y, f32_max(inner_w, 0.0),
+                    .None, .None, inner_w, h_basis_opt, true, metrics, mut cache, mut da, mut df,
+                )
+                f32_max(mres.bottom - start_y, c_ve)
+            }
         } else if eff_h_math is .Some(hm_val) {
             has_basis_hs.push(false)
             resolve_box_h_fast(c_is_bb, c_ve, f32_max(hm_val, 0.0))
@@ -11229,6 +12076,26 @@ priv fn solve_flex_column(
         } else if eff_h_pct is .Some(hp) && h_basis_opt is .Some(hb) {
             has_basis_hs.push(false)
             resolve_box_h_fast(c_is_bb, c_ve, f32_max(hb * hp / 100.0, 0.0))
+        } else if blocks[cidx].image is .Some(img) && img.height > 0.0 {
+            has_basis_hs.push(false)
+            let c_he = style_h_extras(cst)
+            if blocks[cidx].image_has_aspect_ratio && img.width > 0.0 {
+                let ar = img.width / img.height
+                let eff_cw: f32 = if cst.width is .Some(sw) && sw >= 0.0 {
+                    f32_max(resolve_box_w_fast(c_is_bb, c_he, sw) - c_he, 0.0)
+                } else {
+                    img.width
+                }
+                if cst.max_width is .Some(mxw) && mxw >= 0.0 {
+                    eff_cw = f32_min(eff_cw, f32_max(resolve_box_w_fast(c_is_bb, c_he, mxw) - c_he, 0.0))
+                }
+                if cst.min_width is .Some(mnw) && mnw >= 0.0 {
+                    eff_cw = f32_max(eff_cw, f32_max(resolve_box_w_fast(c_is_bb, c_he, mnw) - c_he, 0.0))
+                }
+                eff_cw / ar + c_ve
+            } else {
+                img.height + c_ve
+            }
         } else if can_shrink_or_wrap || grows[i] > 0.0 {
             has_basis_hs.push(false)
             let is_empty_c = cextra.contain.size || match blocks[cidx].kind {
@@ -11285,6 +12152,7 @@ priv fn solve_flex_column(
             cst.overflow == .Visible && !cextra.overflow_y_non_visible && !chints.overflow_y_non_visible
         }
         let min_h_pct_opt = opt_or_f32(chints.min_height_pct, cextra.min_height_pct)
+        let c_min_h_intr = size_mode_to_intrinsic(cst.min_height_mode, .None, .None, chints.min_height_intrinsic)
         let item_min_h: f32 = match (if cslot > 0 { eval_ex_math(extras, cslot, 5, h_basis_opt, cst.font_size) } else { Option<f32>.None }) {
             .Some(mnh) => if mnh > 0.0 { resolve_box_h_fast(c_is_bb, c_ve, mnh) } else { 0.0 }
             .None => match cst.min_height {
@@ -11297,23 +12165,78 @@ priv fn solve_flex_column(
                         }
                         .None => 0.0
                     }
-                } else if cst.min_height_mode == .Auto && c_ov_y_vis {
+                } else if (cst.min_height_mode == .Auto && c_ov_y_vis) || c_min_h_intr != .None {
                     let is_empty_c = cextra.contain.size || match blocks[cidx].kind {
                         .Container { children } => children.is_empty()
                         _ => false
                     }
-                    let auto_min = if blocks[cidx].image is .Some(img) && img.height > 0.0 {
+                    let auto_min: f32 = if blocks[cidx].image is .Some(img) && img.height > 0.0 && img.width > 0.0 && blocks[cidx].image_has_aspect_ratio {
+                        let ar = img.width / img.height
+                        let c_he = style_h_extras(cst)
+                        let eff_min_wc: Option<f32> = match cst.min_width {
+                            .Some(mw) if mw >= 0.0 => .Some(f32_max(resolve_box_w_fast(c_is_bb, c_he, mw) - c_he, 0.0))
+                            _ => .None
+                        }
+                        let eff_max_wc: Option<f32> = match cst.max_width {
+                            .Some(mxw) if mxw >= 0.0 => .Some(f32_max(resolve_box_w_fast(c_is_bb, c_he, mxw) - c_he, 0.0))
+                            _ => .None
+                        }
+                        let item_kw_m = effective_flex_align_kw(cst, container_style, chints.align_self)
+                        let auto_ml_m = cst.margin_left_auto || chints.margin_left_auto || cextra.margin_left_auto
+                        let auto_mr_m = cst.margin_right_auto || chints.margin_right_auto || cextra.margin_right_auto
+                        let def_cw_opt: Option<f32> = if cst.width is .Some(sw) && sw >= 0.0 {
+                            .Some(f32_max(resolve_box_w_fast(c_is_bb, c_he, sw) - c_he, 0.0))
+                        } else if !is_wrapping && container_has_explicit_w && (item_kw_m == 0 || item_kw_m == 1) && !auto_ml_m && !auto_mr_m {
+                            let sw_m = f32_max(inner_w - c_ml - c_mr, 0.0)
+                            if cst.max_width is .Some(mxw) && mxw >= 0.0 { sw_m = f32_min(sw_m, resolve_box_w_fast(c_is_bb, c_he, mxw)) }
+                            if cst.min_width is .Some(mnw) && mnw >= 0.0 { sw_m = f32_max(sw_m, resolve_box_w_fast(c_is_bb, c_he, mnw)) }
+                            .Some(f32_max(sw_m - c_he, 0.0))
+                        } else {
+                            .None
+                        }
+                        let content_h_c = img.height
+                        if eff_max_wc is .Some(mxwc) { content_h_c = f32_min(content_h_c, mxwc / ar) }
+                        if eff_min_wc is .Some(mnwc) { content_h_c = f32_max(content_h_c, mnwc / ar) }
+                        let res_h = content_h_c + c_ve
+                        if def_cw_opt is .Some(dcw) {
+                            let trans_h = dcw / ar + c_ve
+                            if eff_max_wc is .Some(mxwc) { trans_h = f32_min(trans_h, mxwc / ar + c_ve) }
+                            if eff_min_wc is .Some(mnwc) { trans_h = f32_max(trans_h, mnwc / ar + c_ve) }
+                            res_h = if cst.width.is_some() { trans_h } else { f32_max(res_h, trans_h) }
+                            if container_has_explicit_w && cst.width.is_none() {
+                                res_h = f32_min(res_h, trans_h)
+                            }
+                        }
+                        res_h
+                    } else if blocks[cidx].image is .Some(img) && img.height > 0.0 {
                         img.height + c_ve
                     } else if is_empty_c {
                         c_ve
                     } else {
-                        measured_nat_h ?? (if has_explicit_spec_h { bh } else { c_ve })
+                        match measured_nat_h {
+                            .Some(mnh) => mnh
+                            .None => if eff_basis.is_some() && !has_explicit_spec_h {
+                                let da: Vec<DeferredPos> = []
+                                let df: Vec<DeferredPos> = []
+                                let mres = solve_block_at_opts_ex(
+                                    mut blocks, dom, extras, cid, start_x, start_y, f32_max(inner_w, 0.0),
+                                    .None, .None, inner_w, .None, true, metrics, mut cache, mut da, mut df,
+                                )
+                                f32_max(mres.bottom - start_y, c_ve)
+                            } else if has_explicit_spec_h {
+                                bh
+                            } else {
+                                c_ve
+                            }
+                        }
                     }
-                    if !is_content_basis && cst.height is .Some(sh) {
-                        auto_min = f32_min(auto_min, resolve_box_h_fast(c_is_bb, c_ve, f32_max(sh, 0.0)))
-                    }
-                    if max_h_opt is .Some(mc) {
-                        auto_min = f32_min(auto_min, mc)
+                    if c_min_h_intr == .None {
+                        if !is_content_basis && cst.height is .Some(sh) {
+                            auto_min = f32_min(auto_min, resolve_box_h_fast(c_is_bb, c_ve, f32_max(sh, 0.0)))
+                        }
+                        if max_h_opt is .Some(mc) {
+                            auto_min = f32_min(auto_min, mc)
+                        }
                     }
                     auto_min
                 } else {
@@ -11404,8 +12327,14 @@ priv fn solve_flex_column(
 
         let forced_hs: Vec<Option<f32>> = Vec.with_capacity(col_count)
         for j in 0..col_count {
-            if has_basis_hs[col_start + j] {
-                forced_hs.push(.Some(base_heights[col_start + j]))
+            let si = col_start + j
+            let hyp_h = base_heights[si]
+            if max_hs[si] is .Some(mc) { hyp_h = f32_min(hyp_h, mc) }
+            if min_hs[si] > 0.0 { hyp_h = f32_max(hyp_h, min_hs[si]) }
+            if has_basis_hs[si] {
+                forced_hs.push(.Some(hyp_h))
+            } else if max_hs[si] is .Some(mc) && base_heights[si] > mc + 0.001 {
+                forced_hs.push(.Some(hyp_h))
             } else {
                 forced_hs.push(.None)
             }
@@ -11650,9 +12579,24 @@ priv fn solve_flex_column(
                 .None
             } else if !is_wrapping && eff_align == .Stretch && !auto_ml && !auto_mr {
                 let sw = f32_max(inner_w - child_ml - child_mr, 0.0)
-                if cst.max_width is .Some(mw) && mw >= 0.0 { sw = f32_min(sw, resolve_box_width(ctag, cst, mw)) }
-                if cst.min_width is .Some(mnw) && mnw > 0.0 { sw = f32_max(sw, resolve_box_width(ctag, cst, mnw)) }
+                let cslot_w = cextra.str_slot
+                if (if cslot_w > 0 { eval_ex_math(extras, cslot_w, 3, .Some(inner_w), cst.font_size) } else { Option<f32>.None }) is .Some(mw) && mw >= 0.0 {
+                    sw = f32_min(sw, resolve_box_width(ctag, cst, mw))
+                } else if cst.max_width is .Some(mw) && mw >= 0.0 {
+                    sw = f32_min(sw, resolve_box_width(ctag, cst, mw))
+                } else if opt_or_f32(chints.max_width_pct, cextra.max_width_pct) is .Some(mwp) && mwp >= 0.0 {
+                    sw = f32_min(sw, resolve_box_width(ctag, cst, f32_max(inner_w * mwp / 100.0, 0.0)))
+                }
+                if (if cslot_w > 0 { eval_ex_math(extras, cslot_w, 2, .Some(inner_w), cst.font_size) } else { Option<f32>.None }) is .Some(mnw) && mnw > 0.0 {
+                    sw = f32_max(sw, resolve_box_width(ctag, cst, mnw))
+                } else if cst.min_width is .Some(mnw) && mnw > 0.0 {
+                    sw = f32_max(sw, resolve_box_width(ctag, cst, mnw))
+                } else if opt_or_f32(chints.min_width_pct, cextra.min_width_pct) is .Some(mnp) && mnp > 0.0 {
+                    sw = f32_max(sw, resolve_box_width(ctag, cst, f32_max(inner_w * mnp / 100.0, 0.0)))
+                }
                 .Some(sw)
+            } else if blocks[cidx].image.is_some() && blocks[cidx].image_has_aspect_ratio {
+                .None
             } else if cextra.contain.size || cextra.contain.inline_size {
                 .Some(style_h_extras(cst))
             } else {
@@ -12054,8 +12998,19 @@ priv fn solve_flex_column(
                 if cst.min_width is .Some(mnw) && mnw > 0.0 {
                     target_w = f32_max(target_w, resolve_box_width(ctag, cst, mnw))
                 }
-                if target_w > blocks[cidx].rect.width + 0.001 || target_w < blocks[cidx].rect.width - 0.001 {
+                let old_w = blocks[cidx].rect.width
+                if target_w > old_w + 0.001 || target_w < old_w - 0.001 {
                     blocks[cidx].rect.width = target_w
+                    if cst.writing_mode == .VerticalRl && target_w > old_w + 0.001 {
+                        let shift_r = target_w - old_w
+                        let gkids: Vec<BlockId> = match blocks[cidx].kind {
+                            .Container { children: ks } | .FlexRow { children: ks } => ks.clone()
+                            _ => []
+                        }
+                        for gk in gkids {
+                            offset_block_subtree(mut blocks, gk, shift_r, 0.0)
+                        }
+                    }
                 }
             }
             let child_outer_w = blocks[cidx].rect.width + c_ml + c_mr
@@ -15107,26 +16062,61 @@ priv fn solve_block_at(
     res.bottom
 }
 
-priv fn reverse_inflow_children(blocks: Vec<BlockNode>, kids: Vec<BlockId>) -> Vec<BlockId> {
-    let inflow: Vec<BlockId> = []
-    for k in kids {
-        let p = blocks[k.index()].style.position
-        if p != .Absolute && p != .Fixed {
-            inflow.push(k)
+priv fn find_clamped_block_end(
+    blocks: Vec<BlockNode>,
+    bid: BlockId,
+    mut rem: u32,
+    horiz_axis: bool,
+) -> Option<f32> {
+    if rem == 0 { return .None }
+    let idx = bid.index()
+    if idx >= blocks.len() { return .None }
+    let b = blocks[idx]
+    let r = b.rect
+    let st = b.style
+    match b.kind {
+        .Paragraph { .. } => {
+            let lines = b.lines
+            if lines.is_empty() { return .None }
+            let nlines = lines.len().to_u32()
+            let take = if nlines < rem { nlines } else { rem }
+            rem -= take
+            if horiz_axis {
+                let bdr_l = style_border_left(st) + f32_max(st.padding.left, 0.0)
+                let bdr_r = style_border_right(st) + f32_max(st.padding.right, 0.0)
+                let cw = f32_max(r.width - bdr_l - bdr_r, 0.0)
+                let lh = if nlines > 0 && cw > 0.0 { cw / nlines.to_f32() } else { st.font_size }
+                if st.writing_mode == .VerticalRl {
+                    .Some(r.x + r.width - bdr_r - take.to_f32() * lh)
+                } else {
+                    .Some(r.x + bdr_l + take.to_f32() * lh)
+                }
+            } else {
+                let ln = lines[(take - 1).to_u64()]
+                .Some(ln.y + ln.height)
+            }
         }
-    }
-    let out: Vec<BlockId> = Vec.with_capacity(kids.len())
-    let rev_i = inflow.len()
-    for k in kids {
-        let p = blocks[k.index()].style.position
-        if p == .Absolute || p == .Fixed {
-            out.push(k)
-        } else {
-            rev_i -= 1
-            out.push(inflow[rev_i])
+        .Container { children } | .FlexRow { children } => {
+            if b.tag == "__inline_row" {
+                rem -= 1
+                if horiz_axis {
+                    return .Some(if st.writing_mode == .VerticalRl { r.x } else { r.x + r.width })
+                }
+                return .Some(r.y + r.height)
+            }
+            let last_end: Option<f32> = .None
+            for c in children {
+                if rem == 0 { break }
+                let cp = blocks[c.index()].style.position
+                if cp == .Absolute || cp == .Fixed { continue }
+                if find_clamped_block_end(blocks, c, mut rem, horiz_axis) is .Some(v) {
+                    last_end = .Some(v)
+                }
+            }
+            last_end
         }
+        _ => .None
     }
-    out
 }
 
 priv fn collapse_sr_only_subtree(
@@ -15432,13 +16422,22 @@ priv fn solve_block_at_opts_core(
     let is_canvas = blocks[idx].is_canvas
     let fc_opt: Option<FormControlMeta> = if blocks[idx].form_control.is_some() { blocks[idx].form_control.clone() } else { .None }
 
+    let cb_h_is_quirks = match cb_h {
+        .Some(ch) => ch < 0.0
+        .None => false
+    }
+    let abs_cb_h_opt: Option<f32> = match cb_h {
+        .Some(ch) => .Some(if ch < 0.0 { 0.0 - ch } else { ch })
+        .None => .None
+    }
+    let real_cb_h_opt: Option<f32> = if cb_h_is_quirks { .None } else { cb_h }
     let eff_height_is_border_box = false
     let eff_height_px: Option<f32> = match eff_h_math {
         .Some(hm) => .Some(f32_max(hm, 0.0))
         .None => match st.height {
             .Some(h) => .Some(h)
             .None => if extra.height_stretch || hints.height_stretch {
-                match cb_h {
+                match real_cb_h_opt {
                     .Some(ch) => {
                         eff_height_is_border_box = true
                         .Some(f32_max(ch - st.margin.top - st.margin.bottom, 0.0))
@@ -15447,7 +16446,7 @@ priv fn solve_block_at_opts_core(
                 }
             } else {
                 match eff_h_pct {
-                    .Some(hp) => match cb_h {
+                    .Some(hp) => match abs_cb_h_opt {
                         .Some(ch) if ch > 0.0 => .Some(ch * hp / 100.0)
                         _ => .None
                     }
@@ -15481,7 +16480,7 @@ priv fn solve_block_at_opts_core(
         .None => match st.min_height {
             .Some(m) => .Some(m)
             .None => match opt_or_f32(hints.min_height_pct, extra.min_height_pct) {
-                .Some(p) => match cb_h {
+                .Some(p) => match abs_cb_h_opt {
                     .Some(ch) if ch > 0.0 => .Some(ch * p / 100.0)
                     _ => .None
                 }
@@ -15494,7 +16493,7 @@ priv fn solve_block_at_opts_core(
         .None => match st.max_height {
             .Some(m) => .Some(m)
             .None => match opt_or_f32(hints.max_height_pct, extra.max_height_pct) {
-                .Some(p) => match cb_h {
+                .Some(p) => match abs_cb_h_opt {
                     .Some(ch) if ch > 0.0 => .Some(ch * p / 100.0)
                     _ => .None
                 }
@@ -15538,14 +16537,23 @@ priv fn solve_block_at_opts_core(
         .Some(dh) => .Some(f32_max(dh - v_extras, 0.0))
         .None => .None
     }
+    let is_grid = is_grid_container(st, extra)
     let child_cb_h: Option<f32> = match definite_inner_h {
         .Some(dih) => .Some(dih)
-        .None => if st.display == .Inline { cb_h } else { .None }
+        .None => if st.display == .Inline {
+            cb_h
+        } else if extras.is_quirks_mode && !is_grid && !is_table && (st.display != .Flex || is_inline_row) {
+            match abs_cb_h_opt {
+                .Some(ach) => .Some(0.0 - ach)
+                .None => .None
+            }
+        } else {
+            .None
+        }
     }
 
     let is_fixed_cb = extra.contain.layout || extra.contain.paint
     let is_cb = st.position != .Static || is_fixed_cb
-    let is_grid = is_grid_container(st, extra)
     let eff_flex_reverse = st.flex_reverse || hints.flex_reverse || extra.flex_reverse
     let eff_align_content: Option<css.JustifyContent> = match align_content_to_justify(st.align_content) {
         .Some(ac) => .Some(ac)
@@ -15592,28 +16600,73 @@ priv fn solve_block_at_opts_core(
         f32_max(clamp_h - v_extras, 0.0)
     } else if img_opt is .Some(img) {
         let img_has_ar = blocks[idx].image_has_aspect_ratio
+        let has_exp_w_img = forced_width.is_some() || st.width.is_some() || eff_w_math.is_some() || eff_w_pct.is_some()
         let draw_w = if forced_width is .Some(fw) {
             f32_max(fw - h_extras, 0.0)
+        } else if has_exp_w_img {
+            inner_w
         } else {
             img.width
         }
+        let has_exp_h_img = forced_height.is_some() || eff_height_px.is_some()
         let draw_h = if forced_height is .Some(fh) {
             f32_max(fh - v_extras, 0.0)
         } else if eff_height_px is .Some(eh) {
             f32_max(resolve_box_h_fast(is_bb, v_extras, eh) - v_extras, 0.0)
-        } else if forced_width.is_some() && img_has_ar && img.width > 0.0 {
+        } else if has_exp_w_img && img_has_ar && img.width > 0.0 {
             img.height * (draw_w / img.width)
         } else {
             img.height
         }
-        if forced_width.is_none() && draw_w > inner_w && draw_w > 0.0 {
+        if !has_exp_h_img {
+            if eff_max_height_px is .Some(mxh) && mxh >= 0.0 {
+                draw_h = f32_min(draw_h, f32_max(resolve_box_h_fast(is_bb, v_extras, mxh) - v_extras, 0.0))
+            }
+            if eff_min_height_px is .Some(mnh) && mnh >= 0.0 {
+                draw_h = f32_max(draw_h, f32_max(resolve_box_h_fast(is_bb, v_extras, mnh) - v_extras, 0.0))
+            }
+            if !has_exp_w_img && img_has_ar && img.height > 0.0 && (eff_max_height_px.is_some() || eff_min_height_px.is_some()) {
+                draw_w = img.width * (draw_h / img.height)
+            }
+        } else if !has_exp_w_img && img_has_ar && img.height > 0.0 {
+            draw_w = img.width * (draw_h / img.height)
+        }
+        if !has_exp_w_img {
+            if eff_max_w_math is .Some(mw) && mw >= 0.0 {
+                let cw_cap = f32_max(resolve_box_w_fast(is_bb, h_extras, mw) - h_extras, 0.0)
+                if draw_w > cw_cap {
+                    if !has_exp_h_img && img_has_ar && draw_w > 0.0 { draw_h = draw_h * (cw_cap / draw_w) }
+                    draw_w = cw_cap
+                }
+            } else if st.max_width is .Some(mw) && mw >= 0.0 {
+                let cw_cap = f32_max(resolve_box_w_fast(is_bb, h_extras, mw) - h_extras, 0.0)
+                if draw_w > cw_cap {
+                    if !has_exp_h_img && img_has_ar && draw_w > 0.0 { draw_h = draw_h * (cw_cap / draw_w) }
+                    draw_w = cw_cap
+                }
+            }
+            if eff_min_w_math is .Some(mnw) && mnw >= 0.0 {
+                let cw_flr = f32_max(resolve_box_w_fast(is_bb, h_extras, mnw) - h_extras, 0.0)
+                if draw_w < cw_flr {
+                    if !has_exp_h_img && img_has_ar && draw_w > 0.0 { draw_h = draw_h * (cw_flr / draw_w) }
+                    draw_w = cw_flr
+                }
+            } else if st.min_width is .Some(mnw) && mnw >= 0.0 {
+                let cw_flr = f32_max(resolve_box_w_fast(is_bb, h_extras, mnw) - h_extras, 0.0)
+                if draw_w < cw_flr {
+                    if !has_exp_h_img && img_has_ar && draw_w > 0.0 { draw_h = draw_h * (cw_flr / draw_w) }
+                    draw_w = cw_flr
+                }
+            }
+        }
+        if !extras.keep_all_elements && forced_width.is_none() && draw_w > inner_w && draw_w > 0.0 {
             if forced_height.is_none() && eff_height_px.is_none() && img_has_ar {
                 draw_h = draw_h * (inner_w / draw_w)
             }
             draw_w = inner_w
         }
-        if forced_width.is_none() && st.width.is_none() {
-            box_w = f32_min(f32_max(max_box_w, 1.0), draw_w + h_extras)
+        if forced_width.is_none() && st.width.is_none() && eff_w_pct.is_none() && eff_w_math.is_none() {
+            box_w = if extras.keep_all_elements { draw_w + h_extras } else { f32_min(f32_max(max_box_w, 1.0), draw_w + h_extras) }
         }
         f32_max(draw_h, 0.0)
     } else if has_svg || is_canvas {
@@ -15663,33 +16716,28 @@ priv fn solve_block_at_opts_core(
         f32_max(draw_h, 1.0)
     } else if fc_opt is .Some(fc) {
         let line_h = resolved_line_height(st.font_size, st.line_height, metrics)
+        let fc_pref_w = form_control_intrinsic_width(dom, dom_id, fc, st, blocks[idx].kind, metrics)
         if fc.tag == "input" && (fc.input_type == "checkbox" || fc.input_type == "radio") {
             let sz = f32_max(st.font_size + 4.0, 20.0)
-            if st.width.is_none() {
+            if forced_width.is_none() && st.width.is_none() {
                 box_w = f32_min(f32_max(max_box_w, 1.0), sz + h_extras)
             }
             sz
         } else if fc.tag == "textarea" {
-            if st.width.is_none() {
-                box_w = f32_min(f32_max(max_box_w, 1.0), 320.0 + h_extras)
+            if forced_width.is_none() && st.width.is_none() {
+                box_w = f32_min(f32_max(max_box_w, 1.0), fc_pref_w + h_extras)
             }
             line_h * 3.0 + 12.0
         } else if fc.tag == "button"
             || (fc.tag == "input" && (fc.input_type == "submit" || fc.input_type == "button" || fc.input_type == "reset"))
         {
-            let btn_style = TextMeasureStyle { font_size: st.font_size, bold: true, monospace: st.monospace }
-            let text_w = match blocks[idx].kind {
-                .Paragraph { text, runs, .. } => measure_runs_range_width(text, runs, 0, text.len(), btn_style, metrics)
-                _ => 64.0
-            }
-            let pref_w = f32_max(text_w + 24.0, 64.0)
-            if st.width.is_none() {
-                box_w = f32_min(f32_max(max_box_w, 1.0), pref_w + h_extras)
+            if forced_width.is_none() && st.width.is_none() {
+                box_w = f32_min(f32_max(max_box_w, 1.0), fc_pref_w + h_extras)
             }
             f32_max(line_h + 8.0, 32.0)
         } else {
-            if st.width.is_none() {
-                box_w = f32_min(f32_max(max_box_w, 1.0), 240.0 + h_extras)
+            if forced_width.is_none() && st.width.is_none() {
+                box_w = f32_min(f32_max(max_box_w, 1.0), fc_pref_w + h_extras)
             }
             f32_max(line_h + 8.0, 32.0)
         }
@@ -15747,6 +16795,16 @@ priv fn solve_block_at_opts_core(
                 }
                 v_res.2
             } else {
+                let is_empty_cell_para = (blocks[idx].tag == "td" || blocks[idx].tag == "th") && match blocks[idx].kind {
+                    .Paragraph { text, list_marker, .. } => text.is_empty() && list_marker.is_none()
+                    _ => false
+                }
+                if is_empty_cell_para {
+                    blocks[idx].lines = []
+                    blocks[idx].link_boxes = []
+                    blocks[idx].inline_bg_boxes = []
+                    0.0
+                } else {
                 let laid_opt: Option<ParagraphLayout> = match blocks[idx].kind {
                     .Paragraph { text, runs, links, list_marker } => .Some(layout_paragraph_lines(
                         text,
@@ -15775,6 +16833,7 @@ priv fn solve_block_at_opts_core(
                     }
                     .None => 0.0
                 }
+                }
             }
         } else {
             let taken_kind = std.mem.replace(mut blocks[idx].kind, BlockKind.Rule)
@@ -15800,14 +16859,129 @@ priv fn solve_block_at_opts_core(
                         || extra.contain.paint
                         || is_table_cell_or_root
                     let eff_flex_gaps = grid_effective_gaps(st, extra, extras, .Some(f32_max(inner_w, 1.0)), definite_inner_h)
-                    let ch = if is_table {
-                        if is_fixed_cb {
-                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed)
-                        } else if is_cb {
-                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue)
+                    let ch = if is_table && st.writing_mode != .HorizontalTb {
+                        // Vertical writing-mode table: captions and rows progress along horizontal block axis;
+                        // cells within each row stack vertically along the inline axis.
+                        let bsp_h: f32 = if extra.border_collapse {
+                            0.0
                         } else {
-                            solve_table_children(mut blocks, dom, extras, children, content_x, content_y, f32_max(inner_w, 1.0), min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                            extra.border_spacing_h ?? (if extras.keep_all_elements { 2.0 } else { 0.0 })
                         }
+                        let bsp_v: f32 = if extra.border_collapse {
+                            0.0
+                        } else {
+                            extra.border_spacing_v ?? (if extras.keep_all_elements { 2.0 } else { 0.0 })
+                        }
+                        let inflow_t: Vec<BlockId> = []
+                        for c in children {
+                            let cpos = blocks[c.index()].style.position
+                            if cpos == .Absolute {
+                                let dp = DeferredPos { bid: c, static_x: content_x, static_y: content_y }
+                                if is_cb || is_fixed_cb { local_abs.push(dp) } else { abs_queue.push(dp) }
+                            } else if cpos == .Fixed {
+                                let dp = DeferredPos { bid: c, static_x: content_x, static_y: content_y }
+                                if is_fixed_cb { local_fixed.push(dp) } else { fixed_queue.push(dp) }
+                            } else {
+                                inflow_t.push(c)
+                            }
+                        }
+                        let cur_x = content_x + bsp_h
+                        let max_h: f32 = 0.0
+                        let tn = inflow_t.len()
+                        for step in 0..tn {
+                            let ci = if st.writing_mode == .VerticalRl { tn - 1 - step } else { step }
+                            let cid = inflow_t[ci]
+                            let cidx = cid.index()
+                            if blocks[cidx].tag == "tr" {
+                                let row_cells: Vec<BlockId> = match blocks[cidx].kind {
+                                    .FlexRow { children: rcs } => rcs.clone()
+                                    _ => []
+                                }
+                                let cell_y = content_y + bsp_v
+                                let row_w: f32 = 0.0
+                                for cell_id in row_cells {
+                                    let cell_idx = cell_id.index()
+                                    let cres = if is_fixed_cb {
+                                        solve_block_at_opts_ex(mut blocks, dom, extras, cell_id, cur_x, cell_y, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut local_abs, mut local_fixed)
+                                    } else if is_cb {
+                                        solve_block_at_opts_ex(mut blocks, dom, extras, cell_id, cur_x, cell_y, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut local_abs, mut fixed_queue)
+                                    } else {
+                                        solve_block_at_opts_ex(mut blocks, dom, extras, cell_id, cur_x, cell_y, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                                    }
+                                    if blocks[cell_idx].rect.width > row_w { row_w = blocks[cell_idx].rect.width }
+                                    cell_y = cres.bottom + bsp_v
+                                }
+                                // Stretch cells in the row to row_w (in vertical-rl, align cells to right edge of row).
+                                for cell_id in row_cells {
+                                    let cell_idx = cell_id.index()
+                                    let cw = blocks[cell_idx].rect.width
+                                    if st.writing_mode == .VerticalRl && row_w > cw + 0.001 {
+                                        let shift_x = row_w - cw
+                                        offset_block_subtree(mut blocks, cell_id, shift_x, 0.0)
+                                        blocks[cell_idx].rect.x = cur_x
+                                        blocks[cell_idx].rect.width = row_w
+                                    } else if row_w > cw + 0.001 {
+                                        blocks[cell_idx].rect.width = row_w
+                                    }
+                                }
+                                let row_h = f32_max(cell_y - content_y, 0.0)
+                                blocks[cidx].rect = Rect { x: cur_x, y: content_y + bsp_v, width: row_w, height: f32_max(row_h - bsp_v * 2.0, 0.0) }
+                                if row_h > max_h { max_h = row_h }
+                                cur_x += row_w
+                            } else {
+                                let c_mt = blocks[cidx].style.margin.top
+                                let c_mb = blocks[cidx].style.margin.bottom
+                                let c_ml = blocks[cidx].style.margin.left
+                                let c_mr = blocks[cidx].style.margin.right
+                                let cres = if is_fixed_cb {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, content_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut local_abs, mut local_fixed)
+                                } else if is_cb {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, content_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut local_abs, mut fixed_queue)
+                                } else {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, content_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                                }
+                                let c_ow = blocks[cidx].rect.width + c_ml + c_mr
+                                let c_oh = (cres.bottom + c_mb) - content_y
+                                if c_oh > max_h { max_h = c_oh }
+                                cur_x += c_ow
+                            }
+                        }
+                        let used_w = f32_max((cur_x - content_x) + bsp_h, 0.0)
+                        if !has_def_width_spec {
+                            box_w = used_w + h_extras
+                            inner_w = used_w
+                        } else if st.writing_mode == .VerticalRl {
+                            let shift_r = inner_w - used_w
+                            if shift_r > 0.001 || shift_r < -0.001 {
+                                for cid in inflow_t {
+                                    offset_block_subtree(mut blocks, cid, shift_r, 0.0)
+                                }
+                            }
+                        }
+                        max_h
+                    } else if is_table {
+                        let bsp_h: f32 = if extra.border_collapse {
+                            0.0
+                        } else {
+                            extra.border_spacing_h ?? (if extras.keep_all_elements { 2.0 } else { 0.0 })
+                        }
+                        let bsp_v: f32 = if extra.border_collapse {
+                            0.0
+                        } else {
+                            extra.border_spacing_v ?? (if extras.keep_all_elements { 2.0 } else { 0.0 })
+                        }
+                        let t_cx = content_x + bsp_h
+                        let t_cy = content_y + bsp_v
+                        let t_iw = f32_max(inner_w - bsp_h * 2.0, 1.0)
+                        let t_mh = f32_max(min_inner_h - bsp_v * 2.0, 0.0)
+                        let th = if is_fixed_cb {
+                            solve_table_children(mut blocks, dom, extras, children, t_cx, t_cy, t_iw, t_mh, metrics, mut cache, mut local_abs, mut local_fixed)
+                        } else if is_cb {
+                            solve_table_children(mut blocks, dom, extras, children, t_cx, t_cy, t_iw, t_mh, metrics, mut cache, mut local_abs, mut fixed_queue)
+                        } else {
+                            solve_table_children(mut blocks, dom, extras, children, t_cx, t_cy, t_iw, t_mh, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                        }
+                        th + bsp_v * 2.0
                     } else if is_grid {
                         if is_fixed_cb {
                             solve_grid_2d(mut blocks, dom, extras, dom_id, st, children, content_x, content_y, f32_max(inner_w, 0.0), definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed)
@@ -15828,26 +17002,31 @@ priv fn solve_block_at_opts_core(
                         } else {
                             extra.align_content_physical
                         }
+                        let flex_min_h = if is_fieldset && eff_height_px.is_none() && forced_height.is_none() {
+                            0.0
+                        } else {
+                            min_inner_h
+                        }
                         let col_res = if is_fixed_cb {
                             solve_flex_column(
                                 mut blocks, dom, extras, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse, has_exp_h,
                                 eff_align_content, eff_ac_phys_c,
                                 children, content_x, content_y, f32_max(inner_w, 0.0), eff_flex_gaps.0, eff_flex_gaps.1,
-                                st.justify_content, st.align_items, definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed,
+                                st.justify_content, st.align_items, definite_inner_h, flex_min_h, eff_max_height_px, metrics, mut cache, mut local_abs, mut local_fixed,
                             )
                         } else if is_cb {
                             solve_flex_column(
                                 mut blocks, dom, extras, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse, has_exp_h,
                                 eff_align_content, eff_ac_phys_c,
                                 children, content_x, content_y, f32_max(inner_w, 0.0), eff_flex_gaps.0, eff_flex_gaps.1,
-                                st.justify_content, st.align_items, definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue,
+                                st.justify_content, st.align_items, definite_inner_h, flex_min_h, eff_max_height_px, metrics, mut cache, mut local_abs, mut fixed_queue,
                             )
                         } else {
                             solve_flex_column(
                                 mut blocks, dom, extras, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse, has_exp_h,
                                 eff_align_content, eff_ac_phys_c,
                                 children, content_x, content_y, f32_max(inner_w, 0.0), eff_flex_gaps.0, eff_flex_gaps.1,
-                                st.justify_content, st.align_items, definite_inner_h, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue,
+                                st.justify_content, st.align_items, definite_inner_h, flex_min_h, eff_max_height_px, metrics, mut cache, mut abs_queue, mut fixed_queue,
                             )
                         }
                         if st.writing_mode != .HorizontalTb && !has_def_width_spec {
@@ -15860,6 +17039,157 @@ priv fn solve_block_at_opts_core(
                             inner_w = f32_max(box_w - h_extras, 0.0)
                         }
                         col_res.0
+                    } else if extra.column_count > 1 && !is_table && !is_grid && st.display != .Flex && st.writing_mode == .HorizontalTb {
+                        // Horizontal multicol container: lay out column runs side-by-side; spanners full-width.
+                        let cur_y = content_y
+                        let ci: u64 = 0
+                        let nkids = children.len()
+                        let col_w = f32_max(inner_w / extra.column_count.to_f32(), 1.0)
+                        while ci < nkids {
+                            let cid = children[ci]
+                            let cidx = cid.index()
+                            let cpos = blocks[cidx].style.position
+                            if cpos == .Absolute {
+                                let dp = DeferredPos { bid: cid, static_x: content_x, static_y: cur_y }
+                                if is_cb || is_fixed_cb { local_abs.push(dp) } else { abs_queue.push(dp) }
+                                ci += 1
+                                continue
+                            }
+                            if cpos == .Fixed {
+                                let dp = DeferredPos { bid: cid, static_x: content_x, static_y: cur_y }
+                                if is_fixed_cb { local_fixed.push(dp) } else { fixed_queue.push(dp) }
+                                ci += 1
+                                continue
+                            }
+                            if get_layout_extra(extras, blocks[cidx].dom_id).column_span_all {
+                                let c_mt = blocks[cidx].style.margin.top
+                                let c_mb = blocks[cidx].style.margin.bottom
+                                let cres = if is_fixed_cb {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, content_x, cur_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut local_abs, mut local_fixed)
+                                } else if is_cb {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, content_x, cur_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut local_abs, mut fixed_queue)
+                                } else {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, content_x, cur_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                                }
+                                cur_y = cres.bottom + c_mb
+                                ci += 1
+                            } else {
+                                let run_h: f32 = 0.0
+                                let col_i: u64 = 0
+                                while ci < nkids {
+                                    let rcid = children[ci]
+                                    let rcidx = rcid.index()
+                                    let rpos = blocks[rcidx].style.position
+                                    if rpos == .Absolute || rpos == .Fixed { ci += 1; continue }
+                                    if get_layout_extra(extras, blocks[rcidx].dom_id).column_span_all { break }
+                                    let c_mt = blocks[rcidx].style.margin.top
+                                    let c_mb = blocks[rcidx].style.margin.bottom
+                                    let col_x = content_x + col_i.to_f32() * col_w
+                                    let cres = if is_fixed_cb {
+                                        solve_block_at_opts_ex(mut blocks, dom, extras, rcid, col_x, cur_y + c_mt, col_w, .None, .None, col_w, child_cb_h, false, metrics, mut cache, mut local_abs, mut local_fixed)
+                                    } else if is_cb {
+                                        solve_block_at_opts_ex(mut blocks, dom, extras, rcid, col_x, cur_y + c_mt, col_w, .None, .None, col_w, child_cb_h, false, metrics, mut cache, mut local_abs, mut fixed_queue)
+                                    } else {
+                                        solve_block_at_opts_ex(mut blocks, dom, extras, rcid, col_x, cur_y + c_mt, col_w, .None, .None, col_w, child_cb_h, false, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                                    }
+                                    let ch_v = (cres.bottom + c_mb) - cur_y
+                                    if ch_v > run_h { run_h = ch_v }
+                                    col_i += 1
+                                    ci += 1
+                                }
+                                cur_y += run_h
+                            }
+                        }
+                        f32_max(cur_y - content_y, 0.0)
+                    } else if extra.column_count > 1 && !is_table && !is_grid && st.display != .Flex && st.writing_mode != .HorizontalTb {
+                        // Vertical writing-mode multicol container: runs progress along X (RTL for vertical-rl),
+                        // columns within each run stack along Y and align to the run's block-start edge!
+                        let run_starts: Vec<u64> = []
+                        let run_ends: Vec<u64> = []
+                        let inflow_m: Vec<BlockId> = []
+                        for c in children {
+                            let cpos = blocks[c.index()].style.position
+                            if cpos == .Absolute {
+                                let dp = DeferredPos { bid: c, static_x: content_x, static_y: content_y }
+                                if is_cb || is_fixed_cb { local_abs.push(dp) } else { abs_queue.push(dp) }
+                            } else if cpos == .Fixed {
+                                let dp = DeferredPos { bid: c, static_x: content_x, static_y: content_y }
+                                if is_fixed_cb { local_fixed.push(dp) } else { fixed_queue.push(dp) }
+                            } else {
+                                inflow_m.push(c)
+                            }
+                        }
+                        let mi: u64 = 0
+                        while mi < inflow_m.len() {
+                            if get_layout_extra(extras, blocks[inflow_m[mi].index()].dom_id).column_span_all {
+                                run_starts.push(mi)
+                                run_ends.push(mi + 1)
+                                mi += 1
+                            } else {
+                                let s = mi
+                                while mi < inflow_m.len() && !get_layout_extra(extras, blocks[inflow_m[mi].index()].dom_id).column_span_all {
+                                    mi += 1
+                                }
+                                run_starts.push(s)
+                                run_ends.push(mi)
+                            }
+                        }
+                        let cur_x = content_x
+                        let max_h: f32 = 0.0
+                        let nruns = run_starts.len()
+                        for step in 0..nruns {
+                            let ri = if st.writing_mode == .VerticalRl { nruns - 1 - step } else { step }
+                            let rs = run_starts[ri]
+                            let re = run_ends[ri]
+                            let run_w: f32 = 0.0
+                            let run_y = content_y
+                            for k in rs..re {
+                                let cid = inflow_m[k]
+                                let cidx = cid.index()
+                                let c_mt = blocks[cidx].style.margin.top
+                                let c_mb = blocks[cidx].style.margin.bottom
+                                let c_ml = blocks[cidx].style.margin.left
+                                let c_mr = blocks[cidx].style.margin.right
+                                let cres = if is_fixed_cb {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, run_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut local_abs, mut local_fixed)
+                                } else if is_cb {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, run_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut local_abs, mut fixed_queue)
+                                } else {
+                                    solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, run_y + c_mt, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut abs_queue, mut fixed_queue)
+                                }
+                                let c_ow = blocks[cidx].rect.width + c_ml + c_mr
+                                if c_ow > run_w { run_w = c_ow }
+                                run_y = cres.bottom + c_mb
+                            }
+                            if st.writing_mode == .VerticalRl {
+                                // Align shorter columns in the run to the run's right (block-start) edge!
+                                for k in rs..re {
+                                    let cid = inflow_m[k]
+                                    let cidx = cid.index()
+                                    let c_ow = blocks[cidx].rect.width + blocks[cidx].style.margin.left + blocks[cidx].style.margin.right
+                                    let dx = run_w - c_ow
+                                    if dx > 0.001 {
+                                        offset_block_subtree(mut blocks, cid, dx, 0.0)
+                                    }
+                                }
+                            }
+                            let rh = f32_max(run_y - content_y, 0.0)
+                            if rh > max_h { max_h = rh }
+                            cur_x += run_w
+                        }
+                        let used_w = f32_max(cur_x - content_x, 0.0)
+                        if !has_def_width_spec {
+                            box_w = used_w + h_extras
+                            inner_w = used_w
+                        } else if st.writing_mode == .VerticalRl {
+                            let shift_r = inner_w - used_w
+                            if shift_r > 0.001 || shift_r < -0.001 {
+                                for cid in inflow_m {
+                                    offset_block_subtree(mut blocks, cid, shift_r, 0.0)
+                                }
+                            }
+                        }
+                        max_h
                     } else if st.writing_mode != .HorizontalTb && is_inline_row {
                         // Vertical writing mode inline-block line box: items stack vertically along inline Y-axis,
                         // and the line box's horizontal block width shrink-to-fits the widest child!
@@ -15960,6 +17290,32 @@ priv fn solve_block_at_opts_core(
                             }
                         }
                         let used_w = f32_max((cur_x - content_x) - fs_legend_overlap_w, 0.0)
+                        if extra.line_clamp > 0 && !is_inline_row {
+                            blocks[idx].kind = .Container { children: move children }
+                            let rem_w = extra.line_clamp
+                            let clamped_end_opt = find_clamped_block_end(blocks, bid, mut rem_w, true)
+                            let restored_kids: Vec<BlockId> = match std.mem.replace(mut blocks[idx].kind, BlockKind.Rule) {
+                                .Container { children: rk } => rk
+                                _ => []
+                            }
+                            children = move restored_kids
+                            if clamped_end_opt is .Some(cend) {
+                                let clamped_w = if st.writing_mode == .VerticalRl {
+                                    f32_max((content_x + used_w) - cend, 0.0)
+                                } else {
+                                    f32_max(cend - content_x, 0.0)
+                                }
+                                if clamped_w < used_w - 0.001 {
+                                    if st.writing_mode == .VerticalRl {
+                                        let shift_l = used_w - clamped_w
+                                        for cid in inflow_c {
+                                            offset_block_subtree(mut blocks, cid, 0.0 - shift_l, 0.0)
+                                        }
+                                    }
+                                    used_w = clamped_w
+                                }
+                            }
+                        }
                         if !has_def_width_spec {
                             let cw = used_w + h_extras
                             if eff_max_w_math is .Some(mw) { cw = f32_min(cw, resolve_box_w_fast(is_bb, h_extras, f32_max(mw, 0.0))) }
@@ -16052,11 +17408,13 @@ priv fn solve_block_at_opts_core(
                         }
                         stack_h
                     }
-                    if st.display == .Flex && st.flex_direction == .Column && !is_grid && !is_table && eff_flex_reverse {
-                        let vis_kids = reverse_inflow_children(blocks, children)
-                        blocks[idx].kind = .Container { children: move vis_kids }
-                    } else {
-                        blocks[idx].kind = .Container { children: move children }
+                    blocks[idx].kind = .Container { children: move children }
+                    if extra.line_clamp > 0 && !is_inline_row && st.writing_mode == .HorizontalTb {
+                        let rem_h = extra.line_clamp
+                        if find_clamped_block_end(blocks, bid, mut rem_h, false) is .Some(cend) {
+                            let clamped_h = f32_max(cend - content_y, 0.0)
+                            if clamped_h < ch { ch = clamped_h }
+                        }
                     }
                     ch
                 }
@@ -16078,32 +17436,28 @@ priv fn solve_block_at_opts_core(
                             extra.align_content_physical
                         }
                         let flex_row_tag = if is_inline_row { "__inline_row" } else { "" }
+                        let row_def_h = if is_inline_row { cb_h } else { definite_inner_h }
                         if is_fixed_cb {
                             solve_flex_row(
                                 mut blocks, dom, extras, flex_row_tag, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse,
                                 eff_align_content, eff_ac_phys, children, content_x, content_y, f32_max(inner_w, 0.0), eff_flex_gaps.1, eff_flex_gaps.0,
-                                st.justify_content, st.align_items, definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed,
+                                st.justify_content, st.align_items, row_def_h, min_inner_h, metrics, mut cache, mut local_abs, mut local_fixed,
                             )
                         } else if is_cb {
                             solve_flex_row(
                                 mut blocks, dom, extras, flex_row_tag, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse,
                                 eff_align_content, eff_ac_phys, children, content_x, content_y, f32_max(inner_w, 0.0), eff_flex_gaps.1, eff_flex_gaps.0,
-                                st.justify_content, st.align_items, definite_inner_h, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue,
+                                st.justify_content, st.align_items, row_def_h, min_inner_h, metrics, mut cache, mut local_abs, mut fixed_queue,
                             )
                         } else {
                             solve_flex_row(
                                 mut blocks, dom, extras, flex_row_tag, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, eff_flex_reverse,
                                 eff_align_content, eff_ac_phys, children, content_x, content_y, f32_max(inner_w, 0.0), eff_flex_gaps.1, eff_flex_gaps.0,
-                                st.justify_content, st.align_items, definite_inner_h, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue,
+                                st.justify_content, st.align_items, row_def_h, min_inner_h, metrics, mut cache, mut abs_queue, mut fixed_queue,
                             )
                         }
                     }
-                    if !is_grid && eff_flex_reverse {
-                        let vis_kids = reverse_inflow_children(blocks, children)
-                        blocks[idx].kind = .FlexRow { children: move vis_kids }
-                    } else {
-                        blocks[idx].kind = .FlexRow { children: move children }
-                    }
+                    blocks[idx].kind = .FlexRow { children: move children }
                     fh
                 }
             }
@@ -16204,14 +17558,14 @@ priv fn solve_block_at_opts_core(
         let rel_dy: f32 = match st.top {
             .Some(t) => t
             .None => match opt_or_f32(hints.top_pct, extra.top_pct) {
-                .Some(tp) => match cb_h {
+                .Some(tp) => match real_cb_h_opt {
                     .Some(ch) => ch * tp / 100.0
                     .None => 0.0
                 }
                 .None => match st.bottom {
                     .Some(btm) => 0.0 - btm
                     .None => match opt_or_f32(hints.bottom_pct, extra.bottom_pct) {
-                        .Some(bp) => match cb_h {
+                        .Some(bp) => match real_cb_h_opt {
                             .Some(ch) => 0.0 - (ch * bp / 100.0)
                             .None => 0.0
                         }
@@ -17138,8 +18492,8 @@ priv fn build_display_doc_with_tracks(
 ) -> (DisplayDoc, Vec<GridTrackMetrics>) {
     let scan = scan_doc_info(dom)
     let layout_extras = build_layout_extras(
-        dom, styles, viewport_width, scan.html_opt, scan.body_opt, scan.style_ids,
-        true, scan.has_any_shadow_or_slot, scan.attr_nodes,
+        dom, styles, viewport_width, viewport_height, scan.html_opt, scan.body_opt, scan.style_ids,
+        true, scan.has_any_shadow_or_slot, scan.has_table, scan.attr_nodes,
     )
     let b = BuilderState {
         base_url: url.clone()

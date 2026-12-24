@@ -3714,3 +3714,166 @@ test "v0.5 grid baseline shim styled pseudo-boxes abspos grid-area and compute_g
     assert tracks[0].rows.len() == 1 && approx_eq(tracks[0].rows[0], 75.0, 0.5)
 }
 
+test "v0.6 flexbox column min-height intrinsic, stretched column relayout, percentage max-size, and invalid shorthand" {
+    let markup = """
+        <!DOCTYPE html>
+        <style>
+          body { margin: 0; }
+          .outer { display: inline-flex; flex-direction: column; border: 1px solid #000; }
+          .mid { flex-basis: 0px; display: flex; flex-direction: column; min-height: auto; border: 2px solid #0ff; }
+          .kid { flex: 1 1 44px; border: 3px solid #f0f; }
+          .chain { display: flex; flex-direction: column; height: 80px; }
+          .row-grow { display: flex; flex: 1; }
+          .col-stretch { display: flex; flex-direction: column; }
+          .col-leaf { flex: 1; width: 20px; }
+          .pct-row { display: flex; height: 50px; }
+          .pct-item { flex: 1; max-height: 50%; }
+          .pct-child { height: 50%; }
+          .indef-col { display: flex; flex-direction: column; font-size: 18px; line-height: 1; }
+          .indef-item { flex: 1; min-height: 0; }
+          .shorthand-row { display: flex; width: 300px; }
+          .bad-flex { width: 50px; flex: 1 0% 1; }
+          .lh-col { display: flex; flex-direction: column; max-height: 0; overflow: hidden; line-height: 13px; }
+        </style>
+        <div id="o" class="outer"><div id="m" class="mid"><div class="kid">1</div><div class="kid">2</div></div></div>
+        <div class="chain"><div class="row-grow"><div class="col-stretch"><div id="leaf" class="col-leaf"></div></div></div></div>
+        <div class="pct-row"><div id="pi" class="pct-item"><div id="pc" class="pct-child"></div></div></div>
+        <div class="indef-col"><div id="ii" class="indef-item">XXX</div></div>
+        <div class="shorthand-row"><div id="bf" class="bad-flex"></div></div>
+        <div class="lh-col"><div id="lh" style="flex: none;">A</div></div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(o) = dom.get_element_by_id("o") else { assert false; return }
+    let .Some(m) = dom.get_element_by_id("m") else { assert false; return }
+    let .Some(leaf) = dom.get_element_by_id("leaf") else { assert false; return }
+    let .Some(pi) = dom.get_element_by_id("pi") else { assert false; return }
+    let .Some(pc) = dom.get_element_by_id("pc") else { assert false; return }
+    let .Some(ii) = dom.get_element_by_id("ii") else { assert false; return }
+    let .Some(bf) = dom.get_element_by_id("bf") else { assert false; return }
+    let .Some(lh) = dom.get_element_by_id("lh") else { assert false; return }
+    let .Some(mo) = boxes[o.index()] else { assert false; return }
+    let .Some(mm) = boxes[m.index()] else { assert false; return }
+    let .Some(mleaf) = boxes[leaf.index()] else { assert false; return }
+    let .Some(mpi) = boxes[pi.index()] else { assert false; return }
+    let .Some(mpc) = boxes[pc.index()] else { assert false; return }
+    let .Some(mii) = boxes[ii.index()] else { assert false; return }
+    let .Some(mbf) = boxes[bf.index()] else { assert false; return }
+    let .Some(mlh) = boxes[lh.index()] else { assert false; return }
+    assert approx_eq(mo.client_height, 104.0, 0.5)
+    assert approx_eq(mm.client_height, 100.0, 0.5)
+    assert approx_eq(mleaf.offset_height, 80.0, 0.5)
+    assert approx_eq(mpi.offset_height, 25.0, 0.5)
+    assert approx_eq(mpc.offset_height, 12.5, 0.6)
+    assert approx_eq(mii.offset_height, 18.0, 0.5)
+    assert approx_eq(mbf.offset_width, 50.0, 0.5)
+    assert approx_eq(mlh.offset_height, 13.0, 0.5)
+}
+
+test "v0.6 flexbox baseline alignment for tables, multicol, line-clamp, and vertical-rl nested flex" {
+    let markup = """
+        <!DOCTYPE html>
+        <style>
+          body { margin: 0; }
+          .t { display: flex; position: relative; line-height: 0; font-size: 20px; }
+          span { display: inline-block; width: 1em; height: 1em; }
+          table { border-spacing: 0; }
+          td { padding: 5px; font-size: 20px; line-height: 0; }
+          caption { margin: 10px; height: 20px; }
+          .mc { columns: 3; padding: 10px; border: solid 10px; }
+          .lc { line-clamp: 3; -webkit-line-clamp: 3; border: solid 10px; font-size: 40px; overflow: hidden; }
+          .vrl { display: flex; position: relative; writing-mode: vertical-rl; line-height: 0; font-size: 20px; padding: 10px; border: solid 3px; }
+          .vinner { display: flex; border: solid 5px; padding: 10px; flex-wrap: wrap; inline-size: 50px; }
+        </style>
+        <div class="t" style="align-items: first baseline;">
+          <div id="tb1"><span></span></div>
+          <table><caption>top</caption><tr><td style="font-size:10px;"><span></span><br><span></span></td><td><span></span><br><span></span></td></tr><tr><td><span></span><br><span></span></td><td style="font-size:10px;"><span></span><br><span></span></td></tr><caption style="caption-side:bottom;">bot</caption></table>
+        </div>
+        <div class="t" style="align-items: last baseline;">
+          <div id="tb2"><span></span></div>
+          <table><caption>top</caption><tr><td style="font-size:10px;"><span></span><br><span></span></td><td><span></span><br><span></span></td></tr><tr><td><span></span><br><span></span></td><td style="font-size:10px;"><span></span><br><span></span></td></tr><caption style="caption-side:bottom;">bot</caption></table>
+        </div>
+        <div class="t" style="padding: 10px; align-items: last baseline;">
+          <div id="mcb"><span></span></div>
+          <div class="mc"><div style="font-size:10px;"><span></span><br><span></span><br><span></span></div><div style="font-size:30px;"><span></span><br><span></span><br><span></span></div><div style="font-size:20px;"><span></span><br><span></span><br><span></span></div></div>
+        </div>
+        <div class="t" style="padding: 10px; align-items: last baseline;">
+          <div id="lcb" style="font-size:30px;"><span></span></div>
+          <div class="lc"><span></span><br><span></span><br><span></span><br><span></span><br><span></span></div>
+        </div>
+        <div class="vrl" style="align-items: first baseline;">
+          <div id="vfb"><span></span></div>
+          <div class="vinner"><div style="font-size:20px;"><span></span></div><div style="font-size:30px;"><span></span></div><div style="font-size:10px;"><span></span></div><div style="font-size:35px;"><span></span></div></div>
+        </div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(tb1) = dom.get_element_by_id("tb1") else { assert false; return }
+    let .Some(tb2) = dom.get_element_by_id("tb2") else { assert false; return }
+    let .Some(mcb) = dom.get_element_by_id("mcb") else { assert false; return }
+    let .Some(lcb) = dom.get_element_by_id("lcb") else { assert false; return }
+    let .Some(vfb) = dom.get_element_by_id("vfb") else { assert false; return }
+    let .Some(mtb1) = boxes[tb1.index()] else { assert false; return }
+    let .Some(mtb2) = boxes[tb2.index()] else { assert false; return }
+    let .Some(mmcb) = boxes[mcb.index()] else { assert false; return }
+    let .Some(mlcb) = boxes[lcb.index()] else { assert false; return }
+    let .Some(mvfb) = boxes[vfb.index()] else { assert false; return }
+    assert approx_eq(mtb1.offset_top, 45.0, 0.5)
+    assert approx_eq(mtb2.offset_top, 95.0, 0.5)
+    assert approx_eq(mmcb.offset_top, 100.0, 0.5)
+    assert approx_eq(mlcb.offset_top, 110.0, 0.5)
+    assert approx_eq(mvfb.offset_left, 70.0, 0.5)
+}
+
+test "v0.6 flexbox replaced aspect-ratio, form controls, fieldset anonymous box, and quirks percentage height" {
+    let markup = """
+        <style>
+          body { margin: 0; }
+          .row { display: flex; width: 300px; align-items: flex-start; }
+          .row > * { min-width: 0; box-sizing: border-box; margin: 0; }
+          input, textarea { max-width: 100px; }
+          .wide { width: 300px; height: 10px; }
+          fieldset { display: flex; flex-flow: column; justify-content: center; width: 200px; min-height: 200px; padding: 0; border: 1px solid black; position: relative; }
+          .fs-item { width: 100px; height: 100px; }
+          .q-col { display: flex; flex-direction: column; height: 100px; }
+          .ar-row { display: flex; width: 0; height: 120px; }
+        </style>
+        <div class="row"><input id="inp" size="60"><div id="sib"><div class="wide"></div></div></div>
+        <div class="row"><input id="rad1" type="radio"></div>
+        <div><input id="rad2" type="radio"><span>Text</span></div>
+        <fieldset><div id="fsi" class="fs-item"></div></fieldset>
+        <div class="q-col"><div style="height:50px;"></div><div style="flex:1;"><div><div id="qp" style="height:100%;"></div></div></div></div>
+        <div><div style="height:stretch;"><div id="qs" style="width:20px;height:20px;position:relative;top:50%;"></div></div></div>
+        <div class="ar-row"><img id="im" src="support/200x200-green.png" style="margin-bottom:20px;"></div>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let .Some(inp) = dom.get_element_by_id("inp") else { assert false; return }
+    let .Some(sib) = dom.get_element_by_id("sib") else { assert false; return }
+    let .Some(rad1) = dom.get_element_by_id("rad1") else { assert false; return }
+    let .Some(rad2) = dom.get_element_by_id("rad2") else { assert false; return }
+    let .Some(fsi) = dom.get_element_by_id("fsi") else { assert false; return }
+    let .Some(qp) = dom.get_element_by_id("qp") else { assert false; return }
+    let .Some(qs) = dom.get_element_by_id("qs") else { assert false; return }
+    let .Some(im) = dom.get_element_by_id("im") else { assert false; return }
+    let .Some(minp) = boxes[inp.index()] else { assert false; return }
+    let .Some(msib) = boxes[sib.index()] else { assert false; return }
+    let .Some(mrad1) = boxes[rad1.index()] else { assert false; return }
+    let .Some(mrad2) = boxes[rad2.index()] else { assert false; return }
+    let .Some(mfsi) = boxes[fsi.index()] else { assert false; return }
+    let .Some(mqp) = boxes[qp.index()] else { assert false; return }
+    let .Some(mqs) = boxes[qs.index()] else { assert false; return }
+    let .Some(mim) = boxes[im.index()] else { assert false; return }
+    assert approx_eq(minp.offset_width, 100.0, 0.5)
+    assert approx_eq(msib.offset_width, 200.0, 0.5)
+    assert approx_eq(mrad1.offset_width, mrad2.offset_width, 0.5)
+    assert approx_eq(mfsi.offset_top, 0.0, 0.5)
+    assert approx_eq(mqp.offset_height, 50.0, 0.5)
+    assert approx_eq(mqs.offset_top, mqs.y, 0.5)
+    assert approx_eq(mim.offset_width, 100.0, 0.5) && approx_eq(mim.offset_height, 100.0, 0.5)
+}
+
+
